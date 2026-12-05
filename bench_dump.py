@@ -44,20 +44,23 @@ BIGLEN = 1 << 18  # items in the large list
 
 
 class Null:
+    encoding = None
+    
     def write(self, s):
         pass
 
 
 class Keep:
+    encoding = None
+
     def __init__(self):
         self.parts = []
 
     def write(self, s):
-        self.parts.append(s.encode() if isinstance(s, str) else s)
+        self.parts.append(s)
 
     def text(self):
-        # rapidjson's chunks may split a UTF-8 character.
-        return b"".join(self.parts).decode()
+        return "".join(self.parts)
 
 
 ENCODERS = {
@@ -65,14 +68,8 @@ ENCODERS = {
     "fastsimdjson": lambda o, f: fastsimdjson.dump(o, f, **KW),
 }
 if jsonyx:
-    # Released versions have no stream argument yet.
-    try:
-        jsonyx.dump(0, Null(), stream=True)
-        _stream = {"stream": True}
-    except TypeError:
-        _stream = {}
     ENCODERS["jsonyx"] = lambda o, f: jsonyx.dump(
-        o, f, separators=(",", ":"), ensure_ascii=ASCII, end="", **_stream)
+        o, f, separators=(",", ":"), ensure_ascii=ASCII, end="", stream=True)
 if rapidjson:
     ENCODERS["rapidjson"] = lambda o, f: rapidjson.dump(
         o, f, ensure_ascii=ASCII, chunk_size=65536)
@@ -98,23 +95,23 @@ CASES = [
     ("backslash escape", chars("\\"), STRLEN),
     ("character escape", chars("\n"), STRLEN),
     ("7-bit escape", chars("\x1f"), STRLEN),
-    ("null", None, 1),
-    ("boolean", True, 1),
-    ("empty string", "", 1),
-    ("fixed-point float", 123.456, 1),
-    ("scientific float", 1.234e100, 1),
-    ("minimum float", 5e-324, 1),
-    ("maximum float", 1.7976931348623157e308, 1),
-    ("32-bit (+) integer", 2**31 - 1, 1),
-    ("32-bit (-) integer", -(2**31), 1),
-    ("64-bit (+) integer", 2**63 - 1, 1),
-    ("64-bit (-) integer", -(2**63), 1),
-    (">64-bit (+) integer", 2**64, 1),
-    (">64-bit (-) integer", -(2**64), 1),
-    ("empty list", [], 1),
-    ("non-empty list", [0], 1),
-    ("empty dictionary", {}, 1),
-    ("non-empty dictionary", {"": 0}, 1),
+    ("null", [None] * BIGLEN, BIGLEN),
+    ("boolean", [True] * BIGLEN, BIGLEN),
+    ("empty string", [""] * BIGLEN, BIGLEN),
+    ("fixed-point float", [123.456] * BIGLEN, BIGLEN),
+    ("scientific float", [1.234e100] * BIGLEN, BIGLEN),
+    ("minimum float", [5e-324] * BIGLEN, BIGLEN),
+    ("maximum float", [1.7976931348623157e308] * BIGLEN, BIGLEN),
+    ("32-bit (+) integer", [2**31 - 1] * BIGLEN, BIGLEN),
+    ("32-bit (-) integer", [-(2**31)] * BIGLEN, BIGLEN),
+    ("64-bit (+) integer", [2**63 - 1] * BIGLEN, BIGLEN),
+    ("64-bit (-) integer", [-(2**63)] * BIGLEN, BIGLEN),
+    (">64-bit (+) integer", [2**64] * BIGLEN, BIGLEN),
+    (">64-bit (-) integer", [-(2**64)] * BIGLEN, BIGLEN),
+    ("empty list", [[]] * BIGLEN, BIGLEN),
+    ("non-empty list", [[0]] * BIGLEN, BIGLEN),
+    ("empty dictionary", [{}] * BIGLEN, BIGLEN),
+    ("non-empty dictionary", [{"": 0}] * BIGLEN, BIGLEN),
     ("large list", [{"id": i, "name": "item"} for i in range(BIGLEN)], BIGLEN),
 ]
 
