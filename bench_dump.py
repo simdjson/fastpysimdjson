@@ -44,20 +44,23 @@ BIGLEN = 1 << 18  # items in the large list
 
 
 class Null:
+    encoding = None
+    
     def write(self, s):
         pass
 
 
 class Keep:
+    encoding = None
+
     def __init__(self):
         self.parts = []
 
     def write(self, s):
-        self.parts.append(s.encode() if isinstance(s, str) else s)
+        self.parts.append(s)
 
     def text(self):
-        # rapidjson's chunks may split a UTF-8 character.
-        return b"".join(self.parts).decode()
+        return "".join(self.parts)
 
 
 ENCODERS = {
