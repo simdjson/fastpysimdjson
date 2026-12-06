@@ -448,9 +448,57 @@ rows = fastsimdjson.loads_many(data, threads=8)
   In `load_url`, it also bounds the decompressed size, to guard against
   decompression bombs from untrusted servers.
 
-The download comes first, then the decompression and the parsing: they
-do not overlap. At network speeds, the time to decompress and parse (a few
-GB/s) is small next to the time to download.
+With `fetch` and `load_url`, the download comes first, then the
+decompression and the parsing: they do not overlap. At network speeds, the
+time to decompress and parse (a few GB/s) is small next to the time to
+download. To read a large stream of documents as it arrives, pass the
+response of `open_url` to `loads_many`, `map_many` or `count_many` (next
+section).
+
+### Files, paths and responses: input larger than memory
+
+`loads_many`, `map_many` and `count_many` also read a binary file, an HTTP
+response or a path (`pathlib.Path`), compressed or not. The input does not
+have to fit in memory:
+
+```python
+from pathlib import Path
+
+n = fastsimdjson.count_many(Path("events.ndjson.zst"), threads=64,
+                            where={"/type": "PushEvent"})
+for event in fastsimdjson.loads_many(open("events.ndjson.gz", "rb")):
+    ...
+with fastsimdjson.open_url("https://example.com/events.ndjson") as response:
+    names = fastsimdjson.map_many(lambda e: e["repo"]["name"], response, threads=8)
+```
+
+* A regular file at its start (a path, or a file just opened) that is not
+  compressed is mapped into memory and read in place, without a copy: the
+  operating system loads its pages as the threads read them, and drops them
+  when memory runs short. So is a zstd file with `threads=` on
+  free-threaded Python, which is then read in a single pass, a block of
+  frames at a time (see [Compressed input](#compressed-input-gzip-and-zstd)).
+* Anything else (a gzip file, zstd on one thread or with the GIL, a pipe,
+  an HTTP response, a file read from the middle) is read as it comes,
+  decompressed on the way (gzip with `zlib`, zstd frame by frame), in
+  windows of about 64 MiB that end after a line feed. Each window is parsed
+  as a buffer would be, on `threads` threads. A document that a window cuts
+  short (one over several lines) is carried over to the next window, which
+  starts with it; an invalid document is an error as soon as it ends,
+  without reading further. The memory stays a few times the window,
+  whatever the size of the input.
+* `open_url(url, *, headers=None, timeout=None)` opens a URL as `fetch`
+  does (asking for zstd or gzip, the same `headers` and `timeout`, the same
+  checks) and returns the response without reading it.
+* As for a buffer, `loads_many` returns an iterator (it reads a window at a
+  time as you iterate), or with `threads=` a list; `map_many` returns a
+  list and `count_many` an int. `fields=`, `where=`, `type=` and the other
+  options apply. The formats are `"whitespace"` and `"lines"`.
+* A `str` is JSON text, not a path: pass a `pathlib.Path` or an open file.
+  A file opened in text mode raises `TypeError`. The positions in a
+  `JSONDecodeError` are counted from the start of the window.
+
+SOURCES_NUMBERS
 
 ### `loads_many` and `parse_many`: streams of documents
 

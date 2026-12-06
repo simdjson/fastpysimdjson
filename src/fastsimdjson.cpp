@@ -4980,6 +4980,10 @@ struct StreamObject {
   bool chunk;           // a chunk of a parallel run
   bool zstd_frames;     // buf is still zstd: run_stream reads it in blocks, or inflates it
   bool count_only;      // count_many: a document is True, not built (see stream_value)
+  // A window of a larger input (see _many_source): a last document that the
+  // window cuts short ends the stream (stopped), to be read with the next.
+  bool partial;
+  bool stopped;
   Filter *where;        // where=: the documents that satisfy it (owned as fields)
   struct OnDemand *od;  // the On-Demand stream, once started
   PyObject *plan;       // type=: the capsule of the type's plan (owned by the whole stream)
@@ -5244,9 +5248,59 @@ PyObject *stream_fallback(StreamObject *s) {
 
 // In a chunk of a parallel run, json is not called: the run continues in one
 // thread from there, where json decides as it does without threads.
+// Whether the document at `at` (after separators) is cut short by the end
+// of the buffer: an object, array or string that does not close before
+// len, or a number or literal that reaches len. A document that closes is
+// complete, valid or not.
+bool incomplete_tail(const char *buf, size_t at, size_t len) {
+  if (at >= len) {
+    return false;
+  }
+  char c = buf[at];
+  if (c != '{' && c != '[' && c != '"') {
+    for (size_t i = at; i < len; i++) {
+      char d = buf[i];
+      if (json_space(d) || d == '{' || d == '[' || d == '"' || d == ',' || d == ']' ||
+          d == '}') {
+        return false;
+      }
+    }
+    return true;
+  }
+  size_t depth = 0;
+  bool in_string = false;
+  for (size_t i = at; i < len; i++) {
+    char d = buf[i];
+    if (in_string) {
+      if (d == '\\') {
+        i++;
+      } else if (d == '"') {
+        in_string = false;
+        if (depth == 0) {
+          return false; // a string document
+        }
+      }
+    } else if (d == '"') {
+      in_string = true;
+    } else if (d == '{' || d == '[') {
+      depth++;
+    } else if (d == '}' || d == ']') {
+      if (depth <= 1) {
+        return false;
+      }
+      depth--;
+    }
+  }
+  return true;
+}
+
 PyObject *stream_fallback_or_stop(StreamObject *s) {
   if (s->no_fallback) {
     s->need_fallback = true;
+    return nullptr;
+  }
+  if (s->partial && incomplete_tail(s->buf, skip_separators(s, s->last_end), s->len)) {
+    s->stopped = true; // the next window has the rest
     return nullptr;
   }
   return stream_fallback(s);
@@ -5994,8 +6048,11 @@ bool stream_inflate(StreamObject *s, size_t threads) {
 // The stream of the documents in data. With defer_zstd, zstd data in one of
 // the formats that threads cut into pieces is kept compressed (zstd_frames):
 // run_stream then reads its frames in blocks, or decompresses it all.
+// in_place (_inplace=True, from _many_source): a mutable memoryview parsed
+// where it is, without a copy; the caller does not change it meanwhile, and
+// the SIMDJSON_PADDING bytes after it are readable.
 PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy, size_t threads = 1,
-                      bool defer_zstd = false) {
+                      bool defer_zstd = false, bool in_place = false) {
   static const char *kwlist[] = {"data", "format", "batch_size", nullptr};
   PyObject *data;
   OwnedRef decompressed; // the decompressed input, if it was compressed
@@ -6054,7 +6111,7 @@ PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy, size_t thread
     if (buf == nullptr) {
       return nullptr;
     }
-  } else if (PyMemoryView_Check(data) && immutable_exporter(data)) {
+  } else if (PyMemoryView_Check(data) && (in_place || immutable_exporter(data))) {
     // A view of bytes, or of an mmap opened with ACCESS_READ: parsed in place.
     // We parse through a view of our own, so the buffer stays exported (an
     // mmap cannot be closed) even if the caller releases its memoryview.
@@ -6099,6 +6156,7 @@ PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy, size_t thread
   s->zstd_frames = zstd_frames;
   s->count_only = false;
   s->where = nullptr;
+  s->partial = s->stopped = false;
   PyObject *self = reinterpret_cast<PyObject *>(s);
   if (must_copy) {
     PyObject *b = PyBytes_FromObject(data);
@@ -6199,6 +6257,8 @@ StreamObject *stream_over(StreamObject *whole, size_t from, size_t to, bool chun
   s->plan = whole->plan;
   s->count_only = whole->count_only;
   s->where = whole->where;
+  s->partial = !chunk && whole->partial; // a chunk fails instead, for the one-thread run
+  s->stopped = false;
   if (chunk && !g_thread_parser.chunk_parser_busy) {
     if (g_thread_parser.chunk_parser == nullptr) {
       register_thread_cleanup();
@@ -6702,7 +6762,11 @@ void pool_after_fork() {
 // those of the uncompressed input.
 // The list of the documents of whole (or of fn's results), or with
 // whole->count_only, their number (an int).
-PyObject *run_stream(StreamObject *whole, PyObject *fn, size_t threads, bool drop_none) {
+PyObject *run_stream(StreamObject *whole, PyObject *fn, size_t threads, bool drop_none,
+                     size_t *consumed = nullptr) {
+  if (consumed != nullptr) {
+    *consumed = whole->len; // all of it, unless a partial stream stops before
+  }
   PyObject *result = PyList_New(0);
   if (result == nullptr) {
     return nullptr;
@@ -6847,6 +6911,9 @@ PyObject *run_stream(StreamObject *whole, PyObject *fn, size_t threads, bool dro
       break;
     }
   }
+  if (consumed != nullptr && st->stopped) {
+    *consumed = st->last_end;
+  }
   Py_DECREF(reinterpret_cast<PyObject *>(st));
   if (PyErr_Occurred()) {
     Py_DECREF(result);
@@ -6929,6 +6996,25 @@ PyObject *stream_or_list(PyObject *args, PyObject *kwargs, bool lazy, PyObject *
   if (rest == nullptr && PyErr_Occurred()) {
     return nullptr;
   }
+  // _partial (from _many_source): a window of a larger input; the result is
+  // (result, bytes consumed), and with _partial=True a last document cut
+  // short is left for the next window.
+  int partial = -1;
+  {
+    PyObject *flag = pop_keyword(rest, "_partial");
+    if (flag != nullptr) {
+      partial = PyObject_IsTrue(flag);
+      Py_DECREF(flag);
+      if (partial < 0) {
+        Py_XDECREF(rest);
+        return nullptr;
+      }
+      force_list = true;
+    } else if (PyErr_Occurred()) {
+      Py_XDECREF(rest);
+      return nullptr;
+    }
+  }
   Filter *where = nullptr;
   {
     PyObject *spec = pop_keyword(rest, "where");
@@ -6983,7 +7069,21 @@ PyObject *stream_or_list(PyObject *args, PyObject *kwargs, bool lazy, PyObject *
 #else
   bool defer_zstd = false; // one thread does the work
 #endif
-  PyObject *self = make_stream(args, rest, lazy, given ? size_t(threads) : 1, defer_zstd);
+  bool in_place = false;
+  {
+    PyObject *flag = pop_keyword(rest, "_inplace");
+    in_place = flag != nullptr && flag == Py_True;
+    Py_XDECREF(flag);
+    if (PyErr_Occurred()) {
+      Py_XDECREF(rest);
+      delete fields;
+      delete where;
+      Py_XDECREF(plan);
+      return nullptr;
+    }
+  }
+  PyObject *self = make_stream(args, rest, lazy, given ? size_t(threads) : 1, defer_zstd,
+                               in_place);
   Py_XDECREF(rest);
   if (self == nullptr) {
     delete fields;
@@ -6996,6 +7096,7 @@ PyObject *stream_or_list(PyObject *args, PyObject *kwargs, bool lazy, PyObject *
   st->plan = plan;
   st->where = where;
   st->count_only = count_only;
+  st->partial = partial > 0;
   st->owns_fields = true;
   // On-Demand splits documents on white space, like these two formats. It
   // makes the fields, or counts (count_many), and checks where= on the way;
@@ -7020,12 +7121,129 @@ PyObject *stream_or_list(PyObject *args, PyObject *kwargs, bool lazy, PyObject *
                     "threads requires the format 'whitespace', 'lines' or 'json_seq'");
     return nullptr;
   }
-  PyObject *r = run_stream(whole, fn, given ? size_t(threads) : 1, drop_none);
+  size_t consumed;
+  PyObject *r = run_stream(whole, fn, given ? size_t(threads) : 1, drop_none, &consumed);
   Py_DECREF(self);
+  if (r == nullptr || partial < 0) {
+    return r;
+  }
+  return Py_BuildValue("(Nn)", r, Py_ssize_t(consumed));
+}
+
+// --- Sources: files, paths and responses -----------------------------------
+// loads_many, map_many and count_many read a str or a bytes-like object
+// themselves. Anything else (a binary file, an HTTP response, a path) goes
+// to _many_source, defined in Python at the end of this file, which maps
+// files into memory or reads them in windows (calling back with _partial).
+
+PyObject *g_many_source = nullptr; // the module's _many_source (set by exec)
+
+inline bool is_source(PyObject *x) {
+  return !PyUnicode_Check(x) && !PyObject_CheckBuffer(x);
+}
+
+PyObject *from_source(const char *kind, PyObject *fn, PyObject *src, PyObject *kwargs) {
+  PyObject *kw = kwargs != nullptr ? PyDict_Copy(kwargs) : PyDict_New();
+  if (kw == nullptr) {
+    return nullptr;
+  }
+  PyObject *r = PyObject_CallFunction(g_many_source, "sOOO", kind, fn != nullptr ? fn : Py_None,
+                                      src, kw);
+  Py_DECREF(kw);
   return r;
 }
 
+// _zstd_stream(): a zstd decoder for data that arrives in pieces (a capsule).
+// _zstd_feed(decoder, data): (the bytes decompressed from data, whether the
+// last frame is complete). ValueError on invalid data.
+void zstd_stream_free(PyObject *capsule) {
+  ZSTD_freeDCtx(static_cast<ZSTD_DCtx *>(PyCapsule_GetPointer(capsule, "fastsimdjson.zstd")));
+}
+
+PyObject *zstd_stream(PyObject *, PyObject *) {
+  ZSTD_DCtx *ctx = ZSTD_createDCtx();
+  if (ctx == nullptr) {
+    return PyErr_NoMemory();
+  }
+  PyObject *c = PyCapsule_New(ctx, "fastsimdjson.zstd", zstd_stream_free);
+  if (c == nullptr) {
+    ZSTD_freeDCtx(ctx);
+  }
+  return c;
+}
+
+PyObject *zstd_feed(PyObject *, PyObject *args) {
+  PyObject *capsule;
+  Py_buffer view;
+  if (!PyArg_ParseTuple(args, "Oy*:_zstd_feed", &capsule, &view)) {
+    return nullptr;
+  }
+  ZSTD_DCtx *ctx = static_cast<ZSTD_DCtx *>(PyCapsule_GetPointer(capsule, "fastsimdjson.zstd"));
+  if (ctx == nullptr) {
+    PyBuffer_Release(&view);
+    return nullptr;
+  }
+  std::string out;
+  size_t last = 1;
+  bool memory = false;
+  Py_BEGIN_ALLOW_THREADS
+  try {
+    ZSTD_inBuffer in{view.buf, size_t(view.len), 0};
+    size_t step = ZSTD_DStreamOutSize();
+    for (;;) {
+      size_t at = out.size();
+      out.resize(at + step);
+      ZSTD_outBuffer o{&out[at], step, 0};
+      last = ZSTD_decompressStream(ctx, &o, &in);
+      out.resize(at + o.pos);
+      if (ZSTD_isError(last)) {
+        break;
+      }
+      // Done when the input is used and the output was not full (nothing
+      // left to flush).
+      if (in.pos == in.size && o.pos < step) {
+        break;
+      }
+    }
+  } catch (...) {
+    memory = true;
+  }
+  Py_END_ALLOW_THREADS
+  PyBuffer_Release(&view);
+  if (memory) {
+    return PyErr_NoMemory();
+  }
+  if (ZSTD_isError(last)) {
+    PyErr_Format(PyExc_ValueError, "invalid zstd data: %s", ZSTD_getErrorName(last));
+    return nullptr;
+  }
+  return Py_BuildValue("(y#O)", out.data(), Py_ssize_t(out.size()), last == 0 ? Py_True : Py_False);
+}
+
+// _zstd_complete(data): the bytes of the whole zstd frames at the start of
+// data (skippable frames included), which decompress() can take at once.
+PyObject *zstd_complete(PyObject *, PyObject *arg) {
+  Py_buffer view;
+  if (PyObject_GetBuffer(arg, &view, PyBUF_SIMPLE) < 0) {
+    return nullptr;
+  }
+  const char *p = static_cast<const char *>(view.buf);
+  size_t n = size_t(view.len), pos = 0;
+  while (pos < n) {
+    size_t f = ZSTD_findFrameCompressedSize(p + pos, n - pos);
+    if (ZSTD_isError(f)) {
+      break; // cut short (or invalid: the streaming decoder reports it)
+    }
+    pos += f;
+  }
+  PyBuffer_Release(&view);
+  return PyLong_FromSize_t(pos);
+}
+
 PyObject *loads_many(PyObject *, PyObject *args, PyObject *kwargs) {
+  if (PyTuple_GET_SIZE(args) == 1 && is_source(PyTuple_GET_ITEM(args, 0))) {
+    return from_source("loads_many", nullptr, PyTuple_GET_ITEM(args, 0), kwargs);
+  }
   return stream_or_list(args, kwargs, false, nullptr, false, true);
 }
 
@@ -7041,6 +7259,9 @@ PyObject *count_many(PyObject *, PyObject *args, PyObject *kwargs) {
         return nullptr;
       }
     }
+  }
+  if (PyTuple_GET_SIZE(args) == 1 && is_source(PyTuple_GET_ITEM(args, 0))) {
+    return from_source("count_many", nullptr, PyTuple_GET_ITEM(args, 0), kwargs);
   }
   return stream_or_list(args, kwargs, false, nullptr, true, false, false, true);
 }
@@ -7062,6 +7283,9 @@ PyObject *map_many(PyObject *, PyObject *args, PyObject *kwargs) {
   if (!PyCallable_Check(fn)) {
     PyErr_SetString(PyExc_TypeError, "map_many() fn must be callable");
     return nullptr;
+  }
+  if (PyTuple_GET_SIZE(args) == 2 && is_source(PyTuple_GET_ITEM(args, 1))) {
+    return from_source("map_many", fn, PyTuple_GET_ITEM(args, 1), kwargs);
   }
 #if defined(Py_GIL_DISABLED) && PY_VERSION_HEX >= 0x030E0000
   // Each call of a Python function takes a reference to it. Without the
@@ -8658,6 +8882,10 @@ PyMethodDef methods[] = {
      "Decompress gzip or zstd data (detected from its first bytes) to bytes. zstd data made "
      "of frames that record their size is decompressed on several threads with threads=. "
      "ValueError if the data is corrupted, or if its decompressed size exceeds max_size."},
+    {"_zstd_stream", zstd_stream, METH_NOARGS, "A zstd decoder for data in pieces."},
+    {"_zstd_complete", zstd_complete, METH_O, "The bytes of the whole zstd frames at the start."},
+    {"_zstd_feed", zstd_feed, METH_VARARGS,
+     "(decompressed bytes, whether the last frame is complete) for the next piece."},
     {"_decompressed", decompressed_private, METH_VARARGS,
      "Decompress gzip or zstd data; other data is returned as is."},
     {"release", release, METH_NOARGS,
@@ -8823,14 +9051,15 @@ int exec_fastsimdjson(PyObject *module) {
   // fetch and load_url: a few lines of Python over urllib.request, which is
   // imported on the first call, not with the module.
   static const char url_source[] = R"PY(
-def fetch(url, *, headers=None, timeout=None, max_size=None):
-    """fetch(url, *, headers=None, timeout=None, max_size=None)
+def open_url(url, *, headers=None, timeout=None):
+    """open_url(url, *, headers=None, timeout=None)
 
-Download url (a str or a urllib.request.Request) with urllib.request, asking
-for zstd or gzip (Accept-Encoding: zstd, gzip), and return the body as sent:
-every function of this module reads the compressed bytes. headers are added
-to the request and may replace Accept-Encoding. ValueError if the server
-uses another Content-Encoding, or if the body exceeds max_size bytes."""
+Open url (a str or a urllib.request.Request) with urllib.request, asking
+for zstd or gzip (Accept-Encoding: zstd, gzip), and return the response, a
+binary file: loads_many, map_many and count_many read it as it arrives, a
+window at a time, and decompress it on the way. headers are added to the
+request and may replace Accept-Encoding. ValueError if the server uses
+another Content-Encoding."""
     import urllib.request
     if isinstance(url, urllib.request.Request):
         request = url
@@ -8841,14 +9070,26 @@ uses another Content-Encoding, or if the body exceeds max_size bytes."""
     for key, value in (headers or {}).items():
         request.add_header(key, value)
     args = {} if timeout is None else {"timeout": timeout}
-    with urllib.request.urlopen(request, **args) as response:
-        encoding = (response.headers.get("Content-Encoding") or "identity").strip().lower()
-        if encoding not in ("identity", "gzip", "x-gzip", "zstd"):
-            raise ValueError(f"unsupported Content-Encoding: {encoding}")
+    response = urllib.request.urlopen(request, **args)
+    encoding = (response.headers.get("Content-Encoding") or "identity").strip().lower()
+    if encoding not in ("identity", "gzip", "x-gzip", "zstd"):
+        response.close()
+        raise ValueError(f"unsupported Content-Encoding: {encoding}")
+    return response
+
+def fetch(url, *, headers=None, timeout=None, max_size=None):
+    """fetch(url, *, headers=None, timeout=None, max_size=None)
+
+Download url (a str or a urllib.request.Request) with urllib.request, asking
+for zstd or gzip (Accept-Encoding: zstd, gzip), and return the body as sent:
+every function of this module reads the compressed bytes. headers are added
+to the request and may replace Accept-Encoding. ValueError if the server
+uses another Content-Encoding, or if the body exceeds max_size bytes."""
+    if max_size is not None and max_size < 0:
+        raise ValueError("max_size must be at least 0")
+    with open_url(url, headers=headers, timeout=timeout) as response:
         if max_size is None:
             return response.read()
-        if max_size < 0:
-            raise ValueError("max_size must be at least 0")
         data = response.read(max_size + 1)
         if len(data) > max_size:
             raise ValueError(f"the response exceeds max_size ({max_size} bytes)")
@@ -8863,6 +9104,253 @@ both the bytes downloaded and the decompressed bytes."""
     data = fetch(url, headers=headers, timeout=timeout, max_size=max_size)
     data = _decompressed(data, -1 if max_size is None else max_size, threads or 1)
     return loads(data)
+
+# --- Sources: binary files, responses and paths --------------------------------
+# loads_many, map_many and count_many call _many_source for anything but a
+# str or a bytes-like object. A regular file that the threads can read as it
+# is (uncompressed, or zstd frames on free-threaded Python with threads=) is
+# mapped into memory and read in place. Other input is read a piece at a
+# time and decompressed as it comes (gzip, zstd), into windows of about
+# _WINDOW bytes cut after a line feed. Each window is parsed with
+# _partial=True: a last document that the window cuts short (a document
+# over several lines) is left for the next window, which starts with it.
+
+_WINDOW = 64 << 20
+_READ = 4 << 20  # bytes per read
+
+def _codec(head):
+    if head[:2] == b"\x1f\x8b":
+        return "gzip"
+    if len(head) >= 4:
+        magic = int.from_bytes(head[:4], "little")
+        if magic == 0xFD2FB528 or (magic & 0xFFFFFFF0) == 0x184D2A50:
+            return "zstd"
+    return None
+
+def _free_threaded():
+    import sys
+    return not getattr(sys, "_is_gil_enabled", lambda: True)()
+
+def _mapped(src, threads):
+    """A memoryview of src mapped into memory, or None."""
+    import os
+    import stat
+    try:
+        import mmap
+        fd = src.fileno()
+        if src.tell() != 0:
+            return None  # read from where the file is
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size == 0:
+            return None
+        m = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
+    except (AttributeError, ImportError, OSError, ValueError):
+        return None
+    codec = _codec(m[:4])
+    if codec is None or (codec == "zstd" and threads > 1 and _free_threaded()):
+        return memoryview(m)
+    m.close()
+    return None
+
+def _first(src):
+    """The first bytes of src (at least 4, unless it is shorter)."""
+    first = src.read(_READ)
+    if isinstance(first, str):
+        raise TypeError("a file opened in binary mode is required, not a text file")
+    if first is None:
+        raise TypeError("a blocking file is required")
+    while 0 < len(first) < 4:
+        more = src.read(_READ)
+        if not more:
+            break
+        first += more
+    return first
+
+_ZREAD = 4 << 20  # compressed bytes per read, for frames decompressed together
+_ZSTREAM = 256 << 10  # compressed bytes per read, streaming
+
+def _pieces(src, first, codec, threads):
+    """The bytes of src after first, decompressed (codec), in pieces. zstd
+    with threads: the whole frames of each read decompressed together, on
+    threads threads, until a frame is too large for that (a file of one
+    frame); then a frame at a time, as gzip."""
+    read = src.read
+    if codec == "zstd":
+        pending = bytearray(first)
+        eof = False
+        if threads > 1:
+            while True:
+                n = _zstd_complete(pending)
+                if n:
+                    with memoryview(pending) as m, m[:n] as frames:
+                        # 8 threads decompress faster than the windows are read
+                        # and copied; more cost memory (a context, an arena each).
+                        out = decompress(frames, threads=min(threads, 8))
+                    del pending[:n]
+                    if out:
+                        yield out
+                if eof or len(pending) > 4 * _ZREAD:
+                    break  # the end, or a frame too large: stream it
+                more = read(_ZREAD)
+                if more:
+                    pending += more
+                else:
+                    eof = True
+        decoder = _zstd_stream()
+        done = True
+        chunk = bytes(pending)
+        del pending
+        while chunk:
+            for at in range(0, len(chunk), _ZSTREAM):  # pieces of a few MB
+                out, done = _zstd_feed(decoder, chunk[at:at + _ZSTREAM])
+                if out:
+                    yield out
+            chunk = b"" if eof else read(_ZSTREAM)
+        if not done:
+            raise ValueError("truncated zstd data")
+        return
+    import zlib
+    decoder = zlib.decompressobj(31)
+    fed = False
+    chunk = first
+    while chunk:
+        while chunk:
+            try:
+                out = decoder.decompress(chunk, _READ)  # at most _READ bytes
+            except zlib.error as e:
+                raise ValueError(f"invalid gzip data: {e}") from None
+            fed = True
+            if out:
+                yield out
+            if decoder.eof:  # the next member
+                chunk = decoder.unused_data
+                decoder = zlib.decompressobj(31)
+                fed = False
+            else:
+                chunk = decoder.unconsumed_tail
+        chunk = read(_ZSTREAM)
+    if fed and not decoder.eof:
+        raise ValueError("truncated gzip data")
+
+_PAD = 64  # SIMDJSON_PADDING: readable bytes after a window parsed in place
+
+def _window_results(call, src, threads=1):
+    """call(window, partial) for the windows of src: the results. The windows
+    are views of one buffer, filled by readinto (input as it is) or with the
+    decompressed pieces, and parsed in place (_inplace=True)."""
+    first = _first(src)
+    codec = _codec(first)
+    buf = bytearray(min(_WINDOW, 1 << 20) + _PAD)  # grows to a window and a read
+    size = 0
+
+    def room(n):  # len(buf) >= size + n + _PAD
+        nonlocal buf
+        if size + n + _PAD > len(buf):
+            # Up to a window, doubling; past it, an eighth more than needed,
+            # so that a window and a piece fit without twice the memory.
+            need = size + n + _PAD
+            bigger = bytearray(max(min(2 * len(buf), _WINDOW + _PAD), need + need // 8))
+            with memoryview(buf) as m:
+                bigger[:size] = m[:size]
+            buf = bigger
+
+    def fill():
+        nonlocal size
+        if codec is None:
+            room(len(first))
+            buf[:len(first)] = first
+            size = len(first)
+            yield
+            readinto = getattr(src, "readinto", None)
+            while True:
+                if readinto is None:
+                    piece = src.read(_READ)
+                    if not piece:
+                        return
+                    room(len(piece))
+                    buf[size:size + len(piece)] = piece
+                    size += len(piece)
+                else:
+                    room(_READ)
+                    with memoryview(buf) as m:
+                        n = readinto(m[size:size + _READ])
+                    if not n:
+                        return
+                    size += n
+                yield
+        else:
+            for piece in _pieces(src, first, codec, threads):
+                room(len(piece))
+                buf[size:size + len(piece)] = piece
+                size += len(piece)
+                yield
+
+    for _ in fill():
+        if size < _WINDOW:
+            continue
+        cut = buf.rfind(b"\n", 0, size) + 1
+        if cut == 0:
+            continue  # one long line so far: read on
+        with memoryview(buf) as m, m[:cut] as window:
+            result, used = call(window, True)
+        yield result
+        rest = size - used
+        if rest:
+            with memoryview(buf) as m:
+                m[:rest] = bytes(m[used:size])
+        size = rest
+    with memoryview(buf) as m, m[:size] as window:
+        result, used = call(window, False)
+    yield result
+
+def _lazy_documents(src, close, kwargs):
+    try:
+        for result in _window_results(lambda w, p: loads_many(w, _partial=p, _inplace=True, **kwargs), src):
+            yield from result
+    finally:
+        if close is not None:
+            close.close()
+
+def _many_source(kind, fn, src, kwargs):
+    import os
+    kwargs.pop("_partial", None)
+    kwargs.pop("_inplace", None)
+    if kwargs.get("format", "whitespace") not in ("whitespace", "lines"):
+        raise ValueError("a file is read with the format 'whitespace' or 'lines'")
+    close = None
+    if isinstance(src, os.PathLike):
+        src = close = open(src, "rb")
+    elif not hasattr(src, "read"):
+        raise TypeError("data must be str, a bytes-like object, a binary file or a path, "
+                        f"not {type(src).__name__}")
+    has_threads = "threads" in kwargs
+    t = kwargs.get("threads")
+    threads = (os.cpu_count() or 1) if has_threads and (t is None or t == 0) else (t or 1)
+    try:
+        mapped = _mapped(src, threads)
+        if mapped is not None:
+            if kind == "loads_many":
+                return loads_many(mapped, **kwargs)
+            if kind == "map_many":
+                return map_many(fn, mapped, **kwargs)
+            return count_many(mapped, **kwargs)
+        if kind == "loads_many" and not has_threads:
+            gen = _lazy_documents(src, close, kwargs)
+            close = None  # the generator closes it
+            return gen
+        if kind == "count_many":
+            return sum(_window_results(
+                lambda w, p: count_many(w, _partial=p, _inplace=True, **kwargs), src, threads))
+        out = []
+        call = ((lambda w, p: map_many(fn, w, _partial=p, _inplace=True, **kwargs))
+                if kind == "map_many"
+                else (lambda w, p: loads_many(w, _partial=p, _inplace=True, **kwargs)))
+        for result in _window_results(call, src, threads):
+            out += result
+        return out
+    finally:
+        if close is not None:
+            close.close()
 )PY";
   {
     PyObject *globals = PyModule_GetDict(module); // borrowed
@@ -8871,6 +9359,12 @@ both the bytes downloaded and the decompressed bytes."""
       return -1;
     }
     Py_DECREF(r);
+    g_many_source = PyDict_GetItemString(globals, "_many_source"); // borrowed
+    if (g_many_source == nullptr) {
+      PyErr_SetString(PyExc_RuntimeError, "_many_source missing");
+      return -1;
+    }
+    Py_INCREF(g_many_source); // kept: the module is never unloaded
   }
   // isinstance(x, Mapping) / isinstance(x, Sequence) hold for the views.
   if (register_abc("Mapping", ObjectType) < 0 || register_abc("Sequence", ArrayType) < 0 ||

@@ -1,6 +1,8 @@
 # Type information for fastsimdjson (PEP 561 stub-only package). Python never
 # imports this file: it is read by type checkers (mypy, pyright...) only.
 import json
+import os
+from http.client import HTTPResponse
 from urllib.request import Request
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Final, Literal, Protocol, TypeVar, final, overload
@@ -15,6 +17,9 @@ _Input = str | bytes | bytearray | memoryview
 _Format = Literal["whitespace", "lines", "json_seq", "comma", "array"]
 _Fields = str | Sequence[str]
 _Compression = Literal["zstd", "gzip"]
+# loads_many, map_many and count_many also read a binary file (or an HTTP
+# response) and a path, in windows.
+_Source = SupportsRead[bytes] | os.PathLike[str] | os.PathLike[bytes]
 # where=: {JSON pointer: condition}, all of which must hold, or a list of
 # such mappings, one of which must hold.
 _WhereScalar = bool | int | float | str | None
@@ -178,8 +183,13 @@ def compress(
 ) -> bytes: ...
 
 def _decompressed(data: ReadableBuffer, max_size: int, threads: int, /) -> Any: ...
+def _zstd_stream() -> Any: ...
+def _zstd_feed(decoder: Any, data: ReadableBuffer, /) -> tuple[bytes, bool]: ...
 
 # Remote input over urllib.request, asking for zstd or gzip.
+def open_url(
+    url: str | Request, *, headers: Mapping[str, str] | None = None, timeout: float | None = None
+) -> HTTPResponse: ...
 def fetch(
     url: str | Request,
     *,
@@ -199,7 +209,7 @@ def load_url(
 # Streams of documents: an iterator, or with threads= (even None) a list.
 @overload
 def loads_many(
-    data: _Input,
+    data: _Input | _Source,
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
@@ -210,7 +220,7 @@ def loads_many(
 ) -> Iterator[Any]: ...
 @overload
 def loads_many(
-    data: _Input,
+    data: _Input | _Source,
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
@@ -220,7 +230,7 @@ def loads_many(
 ) -> Iterator[_T]: ...
 @overload
 def loads_many(
-    data: _Input,
+    data: _Input | _Source,
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
@@ -231,7 +241,7 @@ def loads_many(
 ) -> Iterator[Any]: ...
 @overload
 def loads_many(
-    data: _Input,
+    data: _Input | _Source,
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
@@ -242,7 +252,7 @@ def loads_many(
 ) -> list[_T]: ...
 @overload
 def loads_many(
-    data: _Input,
+    data: _Input | _Source,
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
@@ -270,7 +280,7 @@ def parse_many(
     where: _Where | None = None,
 ) -> list[Any]: ...
 def count_many(
-    data: _Input,
+    data: _Input | _Source,
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
@@ -279,7 +289,7 @@ def count_many(
 ) -> int: ...
 def map_many(
     fn: Callable[[Any], _R],
-    data: _Input,
+    data: _Input | _Source,
     /,
     *,
     format: _Format = "whitespace",

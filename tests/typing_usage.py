@@ -1,6 +1,7 @@
 # Checked by test_stubs.py with mypy --strict (not run by pytest): each
 # assert_type states the type that the stubs give to a call.
 import io
+import pathlib
 from dataclasses import dataclass
 from collections.abc import Iterator
 from typing import Any
@@ -36,6 +37,10 @@ assert_type(fastsimdjson.loads_many(b"1 2", threads=None, type=User), list[User]
 assert_type(fastsimdjson.loads_many(b"{}", fields=["/a", "/b"], default=0), Iterator[Any])
 assert_type(fastsimdjson.parse_many(b"1 2"), Iterator[Any])
 assert_type(fastsimdjson.count_many(b"1 2"), int)
+assert_type(fastsimdjson.count_many(open("x.ndjson.zst", "rb"), threads=8), int)
+assert_type(fastsimdjson.loads_many(pathlib.Path("x.ndjson")), Iterator[Any])
+assert_type(fastsimdjson.loads_many(io.BytesIO(b"1"), threads=2), list[Any])
+assert_type(fastsimdjson.map_many(len, fastsimdjson.open_url("https://example.com/x"), threads=4), list[int])
 assert_type(
     fastsimdjson.count_many(b"{}", where={"/a": True, "/b": (">", 0), "/c": [("<", 1.5), ("!=", 1)]}),
     int,
