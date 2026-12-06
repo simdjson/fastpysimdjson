@@ -99,7 +99,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          git log -1 --format=%b HEAD > notes.md
+          # %B: the subject and the body; a release commit is often a subject only.
+          git log -1 --format=%B HEAD > notes.md
           gh release create "$TAG" dist/* --verify-tag \
             --title "fastsimdjson ${TAG#v}" \
             --notes-file notes.md --generate-notes
