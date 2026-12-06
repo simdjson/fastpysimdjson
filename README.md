@@ -28,7 +28,8 @@ Against the standard `json` module, `loads` is 3.5 times faster and `parse`
   to 2.1 times as fast as msgspec, 3.9 to 5.2 times as fast as pydantic.
 * **Only what you need.** `parse` gives lazy views and builds only the
   values you read; `fields=` extracts only some fields from each document of
-  a stream.
+  a stream, and `where=` keeps only the documents that match a condition,
+  checked before any Python object is made.
 * **Many threads.** On free-threaded Python, streams of documents (NDJSON,
   JSON Lines) are read and written on many threads: up to 21 GB/s on 64
   cores. Arrow and MessagePack conversions release the GIL and use many
@@ -549,6 +550,76 @@ On 7.6 GB of GitHub events, `map_many` with three fields ran at 3.0 GB/s on
 one core of an Intel Xeon Gold 6548N, against 1.8 GB/s with lazy views
 (`lazy=True`). With 64 threads (free-threaded Python 3.14.10t), it ran at
 113 GB/s (lazy views: 81 GB/s).
+
+### Filtering: `where=` and `count_many`
+
+`where=` keeps only the documents that satisfy a condition. It is checked
+in C++, before any Python object is made for the document, so documents
+that are left out cost only their parsing. `count_many` counts the matching
+documents and builds no Python object at all.
+
+```python
+# active records with a positive score
+n = fastsimdjson.count_many(data, where={"/active": True, "/score": (">", 0)})
+
+# their ids, on 64 threads
+ids = fastsimdjson.loads_many(data, threads=64, fields="/id",
+                              where={"/active": True, "/score": (">", 0)})
+
+# pushes or pull requests in a Python repository
+fastsimdjson.map_many(handle, data, threads=64, where=[
+    {"/type": ("in", ["PushEvent", "PullRequestEvent"]),
+     "/repo/name": ("startswith", "python/")},
+])
+```
+
+`loads_many`, `parse_many`, `map_many` and `count_many` accept `where`, and
+it combines with `fields=`, `type=` and `threads=`. It is a dict that maps
+JSON Pointers (RFC 6901) to conditions, all of which must hold, or a list of
+such dicts, one of which must hold. A condition is:
+
+* a value (`None`, `bool`, `int`, `float` or `str`): the value at the
+  pointer equals it;
+* a tuple `(operator, operand)`, with the operators `"=="`, `"!="`, `"<"`,
+  `"<="`, `">"`, `">="`, `"in"` and `"not in"` (the operand is a list, tuple
+  or set of values), `"exists"` (`True` or `False`) and `"startswith"` (a
+  `str`);
+* a list of such tuples, all of which must hold (`[(">=", 0), ("<", 10)]`).
+
+Values compare as JSON values: `true` is not `1`, a number never equals a
+string, and `null` only equals `None`. Integers and floats compare exactly,
+whatever their size. Strings are ordered by code point, as in Python. A
+value that does not compare with the operand (a string against a number,
+an object or an array) fails `"=="`, `"<"`, `"<="`, `">"`, `">="` and `"in"`,
+and satisfies `"!="` and `"not in"`. A
+missing value (a missing key, an index past the end, or a step into a
+scalar) fails every condition but `("exists", False)`. As with `fields`, a
+key that appears twice in an object refers to its first occurrence.
+
+`count_many(data, *, where=None, format="whitespace", batch_size, threads)`
+returns the number of documents that satisfy `where` (all of them without
+it). With the formats `"whitespace"` and `"lines"`, `count_many`, and
+`loads_many` or `map_many` with `fields=`, read the documents with simdjson's
+On-Demand API, as `fields=` does: the values that no pointer reaches are
+skipped without being checked. A document that only `json` accepts (an
+integer beyond 64 bits, for example) is checked after `json` decodes it,
+with the same result.
+
+On 812 MB of NDJSON (5 million records of 162 bytes), counting the active
+records with a positive score, on an Intel Xeon Gold 6548N (free-threaded
+Python 3.14), in GB/s:
+
+| | 1 thread | 8 threads | 32 threads | 64 threads |
+| --- | ---: | ---: | ---: | ---: |
+| `map_many` with `fields=` and a lambda | 0.91 | 6.93 | 17.6 | 28.5 |
+| `count_many` with `where=` | 1.24 | 8.89 | 24.6 | 41.1 |
+| `count_many` with `where=`, zstd in 256 KiB frames | 0.79 | 6.24 | 17.4 | 33.3 |
+
+`count_many` is 1.4 times as fast as the lambda on one thread and on 64:
+on records this small, most of the time goes to stepping through each
+record, which both do. The
+commands are under [Compressed input](#compressed-input) in the benchmarks
+(`bench_compressed.py streams`).
 
 ### Arrow: `loads_arrow`, `load_arrow_file` and `dumpb_arrow`
 
@@ -1298,6 +1369,18 @@ hits = fastsimdjson.map_many(lambda r: True if r[0] and r[1] > 0 else None,
 | zstd, one frame | 0.64 | 1.52 | 1.85 | 1.89 |
 | zstd, 256 KiB frames | 0.65 | 4.06 | 14.9 | **23.4** |
 | zstd frames without size | 0.60 | 5.00 | 13.8 | 22.6 |
+
+The same query as `count_many(data, where={"/active": True, "/score": (">", 0)},
+threads=t)`, which makes no Python object for the records (see
+[Filtering](#filtering-where-and-count_many)):
+
+| input | 1 thread | 8 | 32 | 64 |
+|---|---:|---:|---:|---:|
+| NDJSON | 1.24 | 8.89 | 24.6 | **41.1** |
+| gzip | 0.92 | 2.50 | 3.03 | 3.10 |
+| zstd, one frame | 0.78 | 1.56 | 1.91 | 1.89 |
+| zstd, 256 KiB frames | 0.79 | 6.24 | 17.4 | **33.3** |
+| zstd frames without size | 0.75 | 5.87 | 16.9 | 31.4 |
 
 **All the records as Python objects**, `loads_many(data, threads=N)` (the
 time to free the 6.4 million dicts afterwards, about a second, is not
