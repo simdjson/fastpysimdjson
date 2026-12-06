@@ -270,6 +270,29 @@ def test_where_huge_integers_against_floats():
     assert fastsimdjson.count_many(text, where={"/a": ("<", math.inf)}) == len(ints)
 
 
+def test_where_fallback_first_key():
+    # A document that only json accepts, with a repeated key: where= and
+    # fields= read the first value, as on the other paths; the document is
+    # still json's (the last value).
+    text = '{"k": 1, "k": 1e999999, "a": {"x": 1, "x": 2}}\n{"k": 1, "k": 2}\n'
+    for kw in ({}, {"threads": 2}):
+        assert fastsimdjson.count_many(text, where={"/k": 1}, **kw) == 2
+        assert fastsimdjson.count_many(text, where={"/a/x": 1}, **kw) == 1
+        got = list(fastsimdjson.loads_many(text, where={"/k": 1}, **kw))
+        assert got == [json.loads(line) for line in text.splitlines()]
+        assert list(fastsimdjson.loads_many(text, fields=["/k", "/a/x"], **kw)) == [
+            (1, 1),
+            (1, None),
+        ]
+        for fmt in ("whitespace", "array", "comma"):
+            data = text if fmt == "whitespace" else (
+                "[" + text.replace("\n{", ",{").strip() + "]" if fmt == "array"
+                else text.replace("\n{", ",{").strip()
+            )
+            got = list(fastsimdjson.loads_many(data, format=fmt, fields="/k", where={"/k": 1}))
+            assert got == [1, 1], fmt
+
+
 def test_where_mapping():
     from types import MappingProxyType
 
