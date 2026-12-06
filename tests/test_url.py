@@ -182,3 +182,31 @@ def test_file_url(tmp_path):
     path = tmp_path / "doc.json.gz"
     path.write_bytes(gzip.compress(RAW))
     assert fastsimdjson.load_url(path.as_uri()) == DOC
+
+
+# open_url: the response, read by the streams as it arrives.
+@pytest.mark.parametrize("encoding", [None, "gzip", "zstd"])
+def test_open_url_streams(server, encoding, monkeypatch):
+    monkeypatch.setattr(fastsimdjson, "_WINDOW", 100000)
+    body = {None: NDJSON, "gzip": gzip.compress(NDJSON),
+            "zstd": fastsimdjson.compress(NDJSON, frame_size=30000)}[encoding]
+    url = route(server, f"/stream-{encoding}.ndjson", body, encoding)
+    expected = [json.loads(line) for line in NDJSON.splitlines()]
+    with fastsimdjson.open_url(url) as response:
+        assert fastsimdjson.map_many(lambda r: r["i"], response, threads=4) == list(range(20000))
+    assert SEEN[f"/stream-{encoding}.ndjson"]["Accept-Encoding"] == "zstd, gzip"
+    with fastsimdjson.open_url(url, headers={"X-Test": "1"}, timeout=10) as response:
+        assert list(fastsimdjson.loads_many(response)) == expected
+    assert SEEN[f"/stream-{encoding}.ndjson"]["X-Test"] == "1"
+    assert fastsimdjson.count_many(fastsimdjson.open_url(url), where={"/i": ("<", 10)}) == 10
+    request = urllib.request.Request(url, headers={"Accept-Encoding": "identity"})
+    with fastsimdjson.open_url(request) as response:
+        assert fastsimdjson.count_many(response) == 20000
+
+
+def test_open_url_errors(server):
+    url = route(server, "/brotli.ndjson", b"xx", "br")
+    with pytest.raises(ValueError, match="Content-Encoding"):
+        fastsimdjson.open_url(url)
+    with pytest.raises(urllib.error.HTTPError):
+        fastsimdjson.open_url(server + "/missing")

@@ -1,4 +1,5 @@
 include vendor/*.h vendor/*.c vendor/*.cpp vendor/zmij-LICENSE vendor/zstd-LICENSE vendor/libdeflate-LICENSE vendor/simdjson_arrow-LICENSE vendor/simdjson_msgpack-LICENSE src/*.cpp src/*.h
 recursive-include vendor/libdeflate *.h *.c
+recursive-include vendor/zstd *.h *.c
 recursive-include tests *.py
 include src/fastsimdjson-stubs/__init__.pyi

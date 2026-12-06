@@ -2,6 +2,7 @@
 
     python bench_compressed.py sizes data.ndjson
     THREADS=1,8,32,64 python bench_compressed.py decompress data.ndjson
+    THREADS=1,8,32,64 python bench_compressed.py compress data.ndjson
     THREADS=1,8,32,64 python3.14t bench_compressed.py streams data.ndjson
     THREADS=1,8,32,64 python bench_compressed.py arrow data.ndjson
     python bench_compressed.py documents file.json...
@@ -16,7 +17,11 @@ writers produce). Needs compression.zstd (Python 3.14).
 * streams: loads_many and map_many with threads= (free-threaded Python for
   several threads), with the collector disabled. The query counts the
   records whose "active" is true and "score" positive, reading only those
-  two fields (fields=).
+  two fields (fields=) in Python, then with count_many(where=...), which
+  checks them without making Python objects.
+* compress: the standard library (gzip.compress, compression.zstd.compress;
+  one thread) against fastsimdjson.compress, at the default levels (gzip 6,
+  zstd 3), with the compressed size.
 * arrow: loads_arrow and json_to_msgpack(ndjson=True).
 * documents: loads of each file, then of the file in gzip, against
   json.loads(gzip.decompress(...)).
@@ -112,6 +117,20 @@ def decompress(path):
             *(gbs(best(lambda: fastsimdjson.decompress(data, threads=t), len(raw))) for t in THREADS))
 
 
+def compress(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    header("format", "MB", "stdlib", "MB", *(f"`compress`, {t}" for t in THREADS))
+    for fmt, stdlib in (("gzip", lambda d: gzip.compress(d, 6)), ("zstd", zstd.compress)):
+        std_out = stdlib(raw)
+        std = best(lambda: stdlib(raw), len(raw), 1)
+        ours = fastsimdjson.compress(raw, fmt)
+        assert fastsimdjson.decompress(ours) == raw
+        row(fmt, f"{len(std_out) / 1e6:.1f}", gbs(std), f"{len(ours) / 1e6:.1f}",
+            *(gbs(best(lambda: fastsimdjson.compress(raw, fmt, threads=t), len(raw)))
+              for t in THREADS))
+
+
 def query(data, t):
     """The number of active records with a positive score."""
     hits = fastsimdjson.map_many(
@@ -119,6 +138,14 @@ def query(data, t):
         drop_none=True, threads=t,
     )
     return len(hits)
+
+
+WHERE = {"/active": True, "/score": (">", 0)}
+
+
+def count(data, t):
+    """The query, with no Python object made for the records."""
+    return fastsimdjson.count_many(data, where=WHERE, threads=t)
 
 
 def streams(path):
@@ -129,9 +156,11 @@ def streams(path):
     want = query(raw, THREADS[-1])
     for name, data in inputs.items():
         assert query(data, THREADS[-1]) == want, name
+        assert count(data, THREADS[-1]) == want, name
     for label, fn in (
         ("`loads_many`", lambda data, t: fastsimdjson.loads_many(data, threads=t)),
         ("`map_many`, query", query),
+        ("`count_many`, the query as `where=`", count),
     ):
         print(f"\n{label}")
         header("input", *(f"{t} threads" for t in THREADS))
@@ -178,5 +207,6 @@ if __name__ == "__main__":
     if command == "documents":
         documents(args)
     else:
-        {"sizes": sizes, "decompress": decompress, "streams": streams, "arrow": arrow}[command](
+        {"sizes": sizes, "decompress": decompress, "compress": compress, "streams": streams,
+         "arrow": arrow}[command](
             args[0])

@@ -1,6 +1,7 @@
 # Checked by test_stubs.py with mypy --strict (not run by pytest): each
 # assert_type states the type that the stubs give to a call.
 import io
+import pathlib
 from dataclasses import dataclass
 from collections.abc import Iterator
 from typing import Any
@@ -35,8 +36,24 @@ assert_type(fastsimdjson.loads_many(b"1 2", threads=4), list[Any])
 assert_type(fastsimdjson.loads_many(b"1 2", threads=None, type=User), list[User])
 assert_type(fastsimdjson.loads_many(b"{}", fields=["/a", "/b"], default=0), Iterator[Any])
 assert_type(fastsimdjson.parse_many(b"1 2"), Iterator[Any])
+assert_type(fastsimdjson.count_many(b"1 2"), int)
+assert_type(fastsimdjson.count_many(open("x.ndjson.zst", "rb"), threads=8), int)
+assert_type(fastsimdjson.loads_many(pathlib.Path("x.ndjson")), Iterator[Any])
+assert_type(fastsimdjson.loads_many(io.BytesIO(b"1"), threads=2), list[Any])
+assert_type(fastsimdjson.map_many(len, fastsimdjson.open_url("https://example.com/x"), threads=4), list[int])
+assert_type(
+    fastsimdjson.count_many(b"{}", where={"/a": True, "/b": (">", 0), "/c": [("<", 1.5), ("!=", 1)]}),
+    int,
+)
+assert_type(
+    fastsimdjson.loads_many(b"{}", where=[{"/s": ("startswith", "x")}, {"/t": ("in", ["a", "b"])}]),
+    Iterator[Any],
+)
+assert_type(fastsimdjson.loads_many(b"{}", threads=2, where={"/a": ("exists", False)}), list[Any])
+assert_type(fastsimdjson.parse_many(b"{}", where={"/a": None}), Iterator[Any])
 assert_type(fastsimdjson.parse_many(b"1 2", threads=2), list[Any])
 assert_type(fastsimdjson.map_many(lambda d: str(d), b"1 2", threads=8, drop_none=True), list[str])
+assert_type(fastsimdjson.map_many(lambda d: d["a"], b"{}", where={"/a": 1}), list[Any])
 doc = fastsimdjson.parse(b'{"a": [1, 2]}')
 if isinstance(doc, fastsimdjson.Object):
     for k, v in doc.items():
@@ -54,6 +71,10 @@ assert_type(fastsimdjson.dumpb_arrow(s), bytes)
 assert_type(fastsimdjson.json_to_msgpack(b"1", ndjson=True), bytes)
 assert_type(fastsimdjson.msgpack_to_json(b"\x01", stream=True), bytes)
 assert_type(fastsimdjson.dumpb_many([{"a": 1}], threads=4), bytes)
+assert_type(fastsimdjson.dumpb_many([{"a": 1}], compress="zstd", level=19, frame_size=1 << 20), bytes)
+assert_type(fastsimdjson.compress(b"{}\n", threads=8), bytes)
+assert_type(fastsimdjson.compress("{}", "gzip", level=9), bytes)
+assert_type(fastsimdjson.dumpb_arrow(s, compress="gzip"), bytes)
 fastsimdjson.release()
 try:
     fastsimdjson.loads(b"x")

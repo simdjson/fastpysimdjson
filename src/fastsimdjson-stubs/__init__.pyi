@@ -1,6 +1,8 @@
 # Type information for fastsimdjson (PEP 561 stub-only package). Python never
 # imports this file: it is read by type checkers (mypy, pyright...) only.
 import json
+import os
+from http.client import HTTPResponse
 from urllib.request import Request
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Final, Literal, Protocol, TypeVar, final, overload
@@ -14,6 +16,21 @@ _R = TypeVar("_R")
 _Input = str | bytes | bytearray | memoryview
 _Format = Literal["whitespace", "lines", "json_seq", "comma", "array"]
 _Fields = str | Sequence[str]
+_Compression = Literal["zstd", "gzip"]
+# loads_many, map_many and count_many also read a binary file (or an HTTP
+# response) and a path, in windows.
+_Source = SupportsRead[bytes] | os.PathLike[str] | os.PathLike[bytes]
+# where=: {JSON pointer: condition}, all of which must hold, or a list of
+# such mappings, one of which must hold.
+_WhereScalar = bool | int | float | str | None
+_WhereOp = (
+    tuple[Literal["==", "!=", "<", "<=", ">", ">="], _WhereScalar]
+    | tuple[Literal["in", "not in"], Iterable[_WhereScalar]]
+    | tuple[Literal["exists"], bool]
+    | tuple[Literal["startswith"], str]
+)
+_WhereCondition = _WhereScalar | _WhereOp | list[_WhereOp]
+_Where = Mapping[str, _WhereCondition] | Sequence[Mapping[str, _WhereCondition]]
 
 class _ArrowSchemaExportable(Protocol):
     def __arrow_c_schema__(self) -> object: ...
@@ -143,6 +160,9 @@ def dumpb_many(
     option: int | None = None,
     *,
     threads: int | None = None,
+    compress: _Compression | None = None,
+    level: int | None = None,
+    frame_size: int | None = None,
 ) -> bytes: ...
 def minify(data: _Input, /) -> bytes: ...
 def _parse_only(data: bytes, /) -> int: ...  # benchmarks: parse, build nothing; the error code
@@ -152,10 +172,24 @@ def _parse_only(data: bytes, /) -> int: ...  # benchmarks: parse, build nothing;
 def decompress(
     data: ReadableBuffer, /, *, max_size: int | None = None, threads: int | None = None
 ) -> bytes: ...
+def compress(
+    data: ReadableBuffer | str,
+    /,
+    format: _Compression = "zstd",
+    *,
+    level: int | None = None,
+    threads: int | None = None,
+    frame_size: int | None = None,
+) -> bytes: ...
 
 def _decompressed(data: ReadableBuffer, max_size: int, threads: int, /) -> Any: ...
+def _zstd_stream() -> Any: ...
+def _zstd_feed(decoder: Any, data: ReadableBuffer, limit: int, /) -> tuple[bytes, int, bool]: ...
 
 # Remote input over urllib.request, asking for zstd or gzip.
+def open_url(
+    url: str | Request, *, headers: Mapping[str, str] | None = None, timeout: float | None = None
+) -> HTTPResponse: ...
 def fetch(
     url: str | Request,
     *,
@@ -175,71 +209,94 @@ def load_url(
 # Streams of documents: an iterator, or with threads= (even None) a list.
 @overload
 def loads_many(
-    data: _Input,
+    data: _Input | _Source,
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
+    where: _Where | None = None,
     fields: _Fields | None = None,
     default: Any = None,
     type: None = None,
 ) -> Iterator[Any]: ...
 @overload
 def loads_many(
-    data: _Input,
+    data: _Input | _Source,
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
+    where: _Where | None = None,
     fields: None = None,
     type: type[_T],
 ) -> Iterator[_T]: ...
 @overload
 def loads_many(
-    data: _Input,
+    data: _Input | _Source,
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
+    where: _Where | None = None,
     fields: _Fields | None = None,
     default: Any = None,
     type: Any = None,
 ) -> Iterator[Any]: ...
 @overload
 def loads_many(
-    data: _Input,
+    data: _Input | _Source,
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
     threads: int | None,
+    where: _Where | None = None,
     fields: None = None,
     type: type[_T],
 ) -> list[_T]: ...
 @overload
 def loads_many(
-    data: _Input,
+    data: _Input | _Source,
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
     threads: int | None,
+    where: _Where | None = None,
     fields: _Fields | None = None,
     default: Any = None,
     type: Any = None,
 ) -> list[Any]: ...
 @overload
 def parse_many(
-    data: _Input, *, format: _Format = "whitespace", batch_size: int = ...
+    data: _Input,
+    *,
+    format: _Format = "whitespace",
+    batch_size: int = ...,
+    where: _Where | None = None,
 ) -> Iterator[Any]: ...
 @overload
 def parse_many(
-    data: _Input, *, format: _Format = "whitespace", batch_size: int = ..., threads: int | None
+    data: _Input,
+    *,
+    format: _Format = "whitespace",
+    batch_size: int = ...,
+    threads: int | None,
+    where: _Where | None = None,
 ) -> list[Any]: ...
+def count_many(
+    data: _Input | _Source,
+    *,
+    format: _Format = "whitespace",
+    batch_size: int = ...,
+    threads: int | None = None,
+    where: _Where | None = None,
+) -> int: ...
 def map_many(
     fn: Callable[[Any], _R],
-    data: _Input,
+    data: _Input | _Source,
     /,
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
     threads: int | None = None,
     lazy: bool = False,
+    where: _Where | None = None,
     fields: _Fields | None = None,
     default: Any = None,
     type: Any = None,
@@ -267,7 +324,16 @@ def load_arrow_file(
     validate_skipped: bool = True,
     threads: int | None = None,
 ) -> ArrowStream: ...
-def dumpb_arrow(data: Any, /, *, write_nulls: bool = True, threads: int | None = None) -> bytes: ...
+def dumpb_arrow(
+    data: Any,
+    /,
+    *,
+    write_nulls: bool = True,
+    threads: int | None = None,
+    compress: _Compression | None = None,
+    level: int | None = None,
+    frame_size: int | None = None,
+) -> bytes: ...
 
 # MessagePack.
 def json_to_msgpack(
