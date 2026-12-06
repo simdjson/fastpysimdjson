@@ -496,15 +496,14 @@ with fastsimdjson.open_url("https://example.com/events.ndjson") as response:
 * A regular file at its start (a path, or a file just opened) that is not
   compressed is mapped into memory and read in place, without a copy: the
   operating system loads its pages as the threads read them, and drops them
-  when memory runs short. So is a zstd file with `threads=` on
-  free-threaded Python, which is then read in a single pass, a block of
-  frames at a time (see [Compressed input](#compressed-input-gzip-and-zstd)).
-* Anything else (a gzip file, zstd on one thread or with the GIL, a pipe,
-  an HTTP response, a file read from the middle) is read as it comes,
-  decompressed on the way (gzip with `zlib`; zstd a few MB at a time, the
-  whole frames of each read together on up to 8 threads, or one large
-  frame bit by bit), in
-  windows of about 64 MiB that end after a line feed. Each window is parsed
+  when memory runs short. (Unless its size falls within 64 bytes of the end
+  of a memory page: such a file is read in windows, as below.)
+* Anything else (a gzip or zstd file, a pipe, an HTTP response, a file read
+  from the middle) is read as it comes, decompressed on the way (gzip with
+  `zlib`; zstd with `threads=`, whole frames of known size together, up to
+  a window at a time, on up to 8 threads; other zstd, such as the single
+  frame that the `zstd` tool writes, a few MB at a time), in windows of
+  about 64 MiB that end after a line feed. Each window is parsed
   as a buffer would be, on `threads` threads. A document that a window cuts
   short (one over several lines) is carried over to the next window, which
   starts with it; an invalid document is an error as soon as it ends,
@@ -520,6 +519,9 @@ with fastsimdjson.open_url("https://example.com/events.ndjson") as response:
 * A `str` is JSON text, not a path: pass a `pathlib.Path` or an open file.
   A file opened in text mode raises `TypeError`. The positions in a
   `JSONDecodeError` are counted from the start of the window.
+* A file that you pass is read to its end, except a mapped file, whose
+  position stays where it was (at its start). A path is opened and closed
+  for you.
 
 On 3.2 GB of NDJSON (the file of the benchmarks, four times), counting the
 records that match a `where=` as in [Filtering](#filtering-where-and-count_many),
@@ -531,7 +533,7 @@ the peak resident size of the process:
 | `open(path, "rb").read()`, then `count_many` | 3.88 | 3414 | 0.96 | 3191 |
 | `Path(path)`: mapped in place | **25.9** | 3372 | 1.13 | 3190 |
 | a pipe (no `fileno`): windows | 2.82 | 623 | 1.00 | 225 |
-| `Path(path + ".zst")`, written by `compress` | **23.4** | 697 | 0.63 | 231 |
+| `Path(path + ".zst")`, written by `compress` | ZST_PATH |
 | the same zstd through a pipe | 2.53 | 726 | 0.63 | 229 |
 | `Path(path + ".gz")` (gzip, level 6) | 0.76 | 611 | 0.51 | 249 |
 
@@ -734,9 +736,9 @@ returns the number of documents that satisfy `where` (all of them without
 it). With the formats `"whitespace"` and `"lines"`, `count_many`, and
 `loads_many` or `map_many` with `fields=`, read the documents with simdjson's
 On-Demand API, as `fields=` does: the values that no pointer reaches are
-skipped without being checked. A document that only `json` accepts (an
-integer beyond 64 bits, for example) is checked after `json` decodes it,
-with the same result.
+skipped without being checked. A document that only `json` accepts (a
+number that overflows a double, such as `1e999999`, for example) is checked
+after `json` decodes it, with the same result.
 
 On 812 MB of NDJSON (5 million records of 162 bytes), counting the active
 records with a positive score, on an Intel Xeon Gold 6548N (free-threaded

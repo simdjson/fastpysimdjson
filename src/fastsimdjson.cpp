@@ -1419,7 +1419,7 @@ bool compile_pointer(PyObject *arg, std::vector<FieldStep> &path) {
   const char *p = PyUnicode_Check(arg) ? PyUnicode_AsUTF8AndSize(arg, &plen) : nullptr;
   if (p == nullptr) {
     if (!PyErr_Occurred()) {
-      PyErr_Format(PyExc_TypeError, "fields must be JSON pointers (str), not %.200s",
+      PyErr_Format(PyExc_TypeError, "JSON pointers must be str, not %.200s",
                    Py_TYPE(arg)->tp_name);
     }
     return false;
@@ -2098,9 +2098,16 @@ int cmp_number(const WhereRead &x, const WhereValue &v) {
     if (!v.digits.empty()) { // an int, or a float with an integer value: exactly
       return cmp_decimal(x.s, x.len, v.digits.data(), v.digits.size());
     }
-    std::string digits(x.s, x.len); // another float: as a double
-    double a = strtod(digits.c_str(), nullptr);
-    return cmp_d_d(a, v.d);
+    // Another float: NaN, an infinity, or one with a fraction, so smaller
+    // than 2^53 in magnitude, while x is at least 2^63. (As a double, an
+    // integer of 309 digits or more would be infinite, and equal to inf.)
+    if (std::isnan(v.d)) {
+      return 2;
+    }
+    if (std::isinf(v.d)) {
+      return v.d > 0 ? -1 : 1;
+    }
+    return x.len > 0 && x.s[0] == '-' ? -1 : 1;
   }
   int r;
   if (x.k == 'l') {
@@ -7215,9 +7222,23 @@ inline bool is_source(PyObject *x) {
   return !PyUnicode_Check(x) && !PyObject_CheckBuffer(x);
 }
 
+// The source passed as data= (borrowed), or nullptr: a file, a response or
+// a path, with no data among the positional arguments.
+PyObject *source_keyword(PyObject *args, Py_ssize_t positional, PyObject *kwargs) {
+  if (PyTuple_GET_SIZE(args) != positional || kwargs == nullptr) {
+    return nullptr;
+  }
+  PyObject *data = PyDict_GetItemString(kwargs, "data"); // borrowed
+  return data != nullptr && is_source(data) ? data : nullptr;
+}
+
 PyObject *from_source(const char *kind, PyObject *fn, PyObject *src, PyObject *kwargs) {
   PyObject *kw = kwargs != nullptr ? PyDict_Copy(kwargs) : PyDict_New();
   if (kw == nullptr) {
+    return nullptr;
+  }
+  if (PyDict_GetItemString(kw, "data") == src && PyDict_DelItemString(kw, "data") < 0) {
+    Py_DECREF(kw);
     return nullptr;
   }
   PyObject *r = PyObject_CallFunction(g_many_source, "sOOO", kind, fn != nullptr ? fn : Py_None,
@@ -7248,7 +7269,8 @@ PyObject *zstd_stream(PyObject *, PyObject *) {
 PyObject *zstd_feed(PyObject *, PyObject *args) {
   PyObject *capsule;
   Py_buffer view;
-  if (!PyArg_ParseTuple(args, "Oy*:_zstd_feed", &capsule, &view)) {
+  Py_ssize_t limit;
+  if (!PyArg_ParseTuple(args, "Oy*n:_zstd_feed", &capsule, &view, &limit)) {
     return nullptr;
   }
   ZSTD_DCtx *ctx = static_cast<ZSTD_DCtx *>(PyCapsule_GetPointer(capsule, "fastsimdjson.zstd"));
@@ -7257,7 +7279,7 @@ PyObject *zstd_feed(PyObject *, PyObject *args) {
     return nullptr;
   }
   std::string out;
-  size_t last = 1;
+  size_t last = 1, used = 0;
   bool memory = false;
   Py_BEGIN_ALLOW_THREADS
   try {
@@ -7273,11 +7295,13 @@ PyObject *zstd_feed(PyObject *, PyObject *args) {
         break;
       }
       // Done when the input is used and the output was not full (nothing
-      // left to flush).
-      if (in.pos == in.size && o.pos < step) {
+      // left to flush), or when the output reaches the limit: highly
+      // compressed input can grow without bound.
+      if ((in.pos == in.size && o.pos < step) || out.size() >= size_t(limit)) {
         break;
       }
     }
+    used = in.pos;
   } catch (...) {
     memory = true;
   }
@@ -7290,32 +7314,62 @@ PyObject *zstd_feed(PyObject *, PyObject *args) {
     PyErr_Format(PyExc_ValueError, "invalid zstd data: %s", ZSTD_getErrorName(last));
     return nullptr;
   }
-  return Py_BuildValue("(y#O)", out.data(), Py_ssize_t(out.size()), last == 0 ? Py_True : Py_False);
+  return Py_BuildValue("(y#nO)", out.data(), Py_ssize_t(out.size()), Py_ssize_t(used),
+                       last == 0 ? Py_True : Py_False);
 }
 
-// _zstd_complete(data): the bytes of the whole zstd frames at the start of
-// data (skippable frames included), which decompress() can take at once.
-PyObject *zstd_complete(PyObject *, PyObject *arg) {
+// _in_place(view): whether a stream parses the buffer in place, without a
+// padded copy (the SIMDJSON_PADDING bytes after it stay on its last page).
+PyObject *in_place_private(PyObject *, PyObject *arg) {
   Py_buffer view;
   if (PyObject_GetBuffer(arg, &view, PyBUF_SIMPLE) < 0) {
     return nullptr;
   }
+  bool r = !needs_unpadded(static_cast<const char *>(view.buf), size_t(view.len));
+  PyBuffer_Release(&view);
+  return PyBool_FromLong(r);
+}
+
+// _zstd_complete(data, limit): (the bytes of the whole zstd frames at the
+// start of data, skippable frames included, that decompress() can take at
+// once: their sizes known and their total at most limit; whether the first
+// frame is for the streaming decoder instead).
+PyObject *zstd_complete(PyObject *, PyObject *args) {
+  Py_buffer view;
+  Py_ssize_t limit;
+  if (!PyArg_ParseTuple(args, "y*n:_zstd_complete", &view, &limit)) {
+    return nullptr;
+  }
   const char *p = static_cast<const char *>(view.buf);
   size_t n = size_t(view.len), pos = 0;
+  unsigned long long total = 0;
+  bool stream = false;
   while (pos < n) {
+    unsigned long long c = ZSTD_getFrameContentSize(p + pos, n - pos);
+    if (c == ZSTD_CONTENTSIZE_ERROR) {
+      break; // a header cut short (or invalid: the streaming decoder reports it)
+    }
+    if (c == ZSTD_CONTENTSIZE_UNKNOWN || total + c > (unsigned long long)limit) {
+      stream = pos == 0; // too large, or of unknown size: for the streaming decoder
+      break;
+    }
     size_t f = ZSTD_findFrameCompressedSize(p + pos, n - pos);
     if (ZSTD_isError(f)) {
-      break; // cut short (or invalid: the streaming decoder reports it)
+      break; // cut short
     }
     pos += f;
+    total += c;
   }
   PyBuffer_Release(&view);
-  return PyLong_FromSize_t(pos);
+  return Py_BuildValue("(nO)", Py_ssize_t(pos), stream ? Py_True : Py_False);
 }
 
 PyObject *loads_many(PyObject *, PyObject *args, PyObject *kwargs) {
   if (PyTuple_GET_SIZE(args) == 1 && is_source(PyTuple_GET_ITEM(args, 0))) {
     return from_source("loads_many", nullptr, PyTuple_GET_ITEM(args, 0), kwargs);
+  }
+  if (PyObject *src = source_keyword(args, 0, kwargs)) {
+    return from_source("loads_many", nullptr, src, kwargs);
   }
   return stream_or_list(args, kwargs, false, nullptr, false, true);
 }
@@ -7335,6 +7389,9 @@ PyObject *count_many(PyObject *, PyObject *args, PyObject *kwargs) {
   }
   if (PyTuple_GET_SIZE(args) == 1 && is_source(PyTuple_GET_ITEM(args, 0))) {
     return from_source("count_many", nullptr, PyTuple_GET_ITEM(args, 0), kwargs);
+  }
+  if (PyObject *src = source_keyword(args, 0, kwargs)) {
+    return from_source("count_many", nullptr, src, kwargs);
   }
   return stream_or_list(args, kwargs, false, nullptr, true, false, false, true);
 }
@@ -7359,6 +7416,9 @@ PyObject *map_many(PyObject *, PyObject *args, PyObject *kwargs) {
   }
   if (PyTuple_GET_SIZE(args) == 2 && is_source(PyTuple_GET_ITEM(args, 1))) {
     return from_source("map_many", fn, PyTuple_GET_ITEM(args, 1), kwargs);
+  }
+  if (PyObject *src = source_keyword(args, 1, kwargs)) {
+    return from_source("map_many", fn, src, kwargs);
   }
 #if defined(Py_GIL_DISABLED) && PY_VERSION_HEX >= 0x030E0000
   // Each call of a Python function takes a reference to it. Without the
@@ -8776,6 +8836,19 @@ PyObject *compress(PyObject *, PyObject *args, PyObject *kwargs) {
   if (PyObject_GetBuffer(data, &view, PyBUF_SIMPLE) < 0) {
     return nullptr;
   }
+  if (!view.readonly) {
+    // compress_buffer releases the GIL: another thread could change a
+    // bytearray (or a writable memoryview) meanwhile. Compress a copy.
+    PyObject *copy = PyBytes_FromStringAndSize(static_cast<const char *>(view.buf), view.len);
+    PyBuffer_Release(&view);
+    if (copy == nullptr) {
+      return nullptr;
+    }
+    PyObject *r = compress_buffer(PyBytes_AS_STRING(copy), size_t(PyBytes_GET_SIZE(copy)), zstd,
+                                  lvl, frame, nthreads);
+    Py_DECREF(copy);
+    return r;
+  }
   PyObject *r = compress_buffer(static_cast<const char *>(view.buf), size_t(view.len), zstd, lvl,
                                 frame, nthreads);
   PyBuffer_Release(&view);
@@ -8930,7 +9003,8 @@ PyMethodDef methods[] = {
      METH_VARARGS | METH_KEYWORDS,
      "dumpb_arrow(data, /, *, write_nulls=True, threads=None, compress=None, level=None, "
      "frame_size=None)\n--\n\n"
-     "Arrow data (a pyarrow.Table, a polars.DataFrame...) as NDJSON bytes: one object per row."},
+     "Arrow data (a pyarrow.Table, a polars.DataFrame...) as NDJSON bytes: one object per row; "
+     "with compress ('zstd' or 'gzip'), those bytes compressed."},
     {"json_to_msgpack",
      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(json_to_msgpack)),
      METH_VARARGS | METH_KEYWORDS,
@@ -8960,7 +9034,8 @@ PyMethodDef methods[] = {
      "of frames that record their size is decompressed on several threads with threads=. "
      "ValueError if the data is corrupted, or if its decompressed size exceeds max_size."},
     {"_zstd_stream", zstd_stream, METH_NOARGS, "A zstd decoder for data in pieces."},
-    {"_zstd_complete", zstd_complete, METH_O, "The bytes of the whole zstd frames at the start."},
+    {"_in_place", in_place_private, METH_O, "Whether a stream parses the buffer in place."},
+    {"_zstd_complete", zstd_complete, METH_VARARGS, "The bytes of the whole zstd frames at the start."},
     {"_zstd_feed", zstd_feed, METH_VARARGS,
      "(decompressed bytes, whether the last frame is complete) for the next piece."},
     {"_decompressed", decompressed_private, METH_VARARGS,
@@ -9217,11 +9292,7 @@ def _codec(head):
             return "zstd"
     return None
 
-def _free_threaded():
-    import sys
-    return not getattr(sys, "_is_gil_enabled", lambda: True)()
-
-def _mapped(src, threads):
+def _mapped(src):
     """A memoryview of src mapped into memory, or None."""
     import os
     import stat
@@ -9236,9 +9307,12 @@ def _mapped(src, threads):
         m = mmap.mmap(fd, 0, access=mmap.ACCESS_READ)
     except (AttributeError, ImportError, OSError, ValueError):
         return None
-    codec = _codec(m[:4])
-    if codec is None or (codec == "zstd" and threads > 1 and _free_threaded()):
-        return memoryview(m)
+    # Only uncompressed input, and only when the stream can read the mapping
+    # in place: it would copy (or decompress) the whole file otherwise.
+    view = memoryview(m)
+    if _codec(m[:4]) is None and _in_place(view):
+        return view
+    view.release()
     m.close()
     return None
 
@@ -9270,7 +9344,8 @@ def _pieces(src, first, codec, threads):
         eof = False
         if threads > 1:
             while True:
-                n = _zstd_complete(pending)
+                # Whole frames that decompress to at most a window together.
+                n, stream = _zstd_complete(pending, _WINDOW)
                 if n:
                     with memoryview(pending) as m, m[:n] as frames:
                         # 8 threads decompress faster than the windows are read
@@ -9279,8 +9354,9 @@ def _pieces(src, first, codec, threads):
                     del pending[:n]
                     if out:
                         yield out
-                if eof or len(pending) > 4 * _ZREAD:
-                    break  # the end, or a frame too large: stream it
+                    continue
+                if stream or eof or len(pending) > 4 * _ZREAD:
+                    break  # the end, or a frame too large or of unknown size
                 more = read(_ZREAD)
                 if more:
                     pending += more
@@ -9291,10 +9367,17 @@ def _pieces(src, first, codec, threads):
         chunk = bytes(pending)
         del pending
         while chunk:
-            for at in range(0, len(chunk), _ZSTREAM):  # pieces of a few MB
-                out, done = _zstd_feed(decoder, chunk[at:at + _ZSTREAM])
+            at = 0
+            while True:  # at most _READ bytes out per call
+                with memoryview(chunk) as m, m[at:] as rest:
+                    out, used, finished = _zstd_feed(decoder, rest, _READ)
+                if used or out:  # an empty call between frames says nothing
+                    done = finished
+                at += used
                 if out:
                     yield out
+                if at >= len(chunk) and len(out) < _READ:
+                    break
             chunk = b"" if eof else read(_ZSTREAM)
         if not done:
             raise ValueError("truncated zstd data")
@@ -9413,11 +9496,13 @@ def _many_source(kind, fn, src, kwargs):
     elif not hasattr(src, "read"):
         raise TypeError("data must be str, a bytes-like object, a binary file or a path, "
                         f"not {type(src).__name__}")
+    elif isinstance(src.read(0), str):  # before the file is mapped
+        raise TypeError("a file opened in binary mode is required, not a text file")
     has_threads = "threads" in kwargs
     t = kwargs.get("threads")
     threads = (os.cpu_count() or 1) if has_threads and (t is None or t == 0) else (t or 1)
     try:
-        mapped = _mapped(src, threads)
+        mapped = _mapped(src)
         if mapped is not None:
             if kind == "loads_many":
                 return loads_many(mapped, **kwargs)

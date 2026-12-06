@@ -224,6 +224,71 @@ def test_invalid_document_stops_early(monkeypatch):
     assert reader.read_bytes < 30000
 
 
+def test_data_keyword(tmp_path):
+    path = tmp_path / "data.ndjson"
+    path.write_bytes(NDJSON)
+    assert list(fastsimdjson.loads_many(data=path)) == RECORDS
+    assert fastsimdjson.count_many(data=io.BytesIO(NDJSON), threads=2) == len(RECORDS)
+    assert fastsimdjson.map_many(len, data=path, threads=2) == [3] * len(RECORDS)
+    with open(path, "rb") as f:
+        assert fastsimdjson.count_many(data=f, where={"/i": ("<", 10)}) == 10
+
+
+def test_text_file_rejected(tmp_path):
+    # Even a regular file at its start, which would be mapped in binary mode.
+    path = tmp_path / "data.ndjson"
+    path.write_bytes(NDJSON)
+    with open(path) as f:
+        with pytest.raises(TypeError, match="binary mode"):
+            fastsimdjson.count_many(f)
+        with pytest.raises(TypeError, match="binary mode"):
+            fastsimdjson.loads_many(f, threads=2)
+
+
+@pytest.mark.skipif(sys.platform == "emscripten", reason="no mmap")
+def test_sizes_near_a_page(tmp_path):
+    # A file whose padding would cross a page (its size a multiple of the
+    # page, or just under) is read in windows rather than copied in full.
+    import mmap
+
+    page = mmap.PAGESIZE
+    for size in (page, 2 * page, 3 * page - 1, 3 * page - 64, 3 * page - 65, 3 * page + 1):
+        lines = NDJSON[: NDJSON.index(b"\n", size // 2) + 1]
+        filler = size - len(lines) - 1
+        raw = lines + b" " * filler + b"\n"
+        assert len(raw) == size
+        path = tmp_path / f"d{size}.ndjson"
+        path.write_bytes(raw)
+        expected = list(fastsimdjson.loads_many(raw))
+        assert list(fastsimdjson.loads_many(path)) == expected
+        assert fastsimdjson.count_many(path, threads=3) == len(expected)
+
+
+def test_zstd_file_not_decompressed_whole(tmp_path, monkeypatch):
+    # A zstd file (one frame, as the zstd tool writes, or frames) is read in
+    # windows, whatever threads=: never decompressed whole.
+    import tracemalloc
+
+    monkeypatch.setattr(fastsimdjson, "_WINDOW", 1 << 20)
+    monkeypatch.setattr(fastsimdjson, "_READ", 64 << 10)
+    monkeypatch.setattr(fastsimdjson, "_ZREAD", 64 << 10)
+    monkeypatch.setattr(fastsimdjson, "_ZSTREAM", 16 << 10)
+    data = NDJSON * 16
+    forms = [fastsimdjson.compress(data)]
+    if zstd is not None:
+        forms.append(zstd.compress(data))
+    for i, form in enumerate(forms):
+        path = tmp_path / f"d{i}.ndjson.zst"
+        path.write_bytes(form)
+        for threads in (None, 4):
+            kw = {} if threads is None else {"threads": threads}
+            tracemalloc.start()
+            assert fastsimdjson.count_many(path, **kw) == len(RECORDS) * 16
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+            assert peak < len(data) // 4, (i, threads, peak)
+
+
 @pytest.mark.skipif(sys.platform == "emscripten", reason="no mmap")
 def test_mapped_in_place(tmp_path):
     # An uncompressed file is not copied: a 64 MB file is read without the
@@ -232,6 +297,7 @@ def test_mapped_in_place(tmp_path):
 
     path = tmp_path / "big.ndjson"
     data = NDJSON * 64
+    data += b" " * (len(data) % 4096 < 100) * 200  # its padding on its last page
     path.write_bytes(data)
     tracemalloc.start()
     assert fastsimdjson.count_many(path, threads=4) == len(RECORDS) * 64
