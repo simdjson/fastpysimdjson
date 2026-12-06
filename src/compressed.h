@@ -583,7 +583,172 @@ struct BlockSource {
   }
 };
 
+// --- Compression -------------------------------------------------------------
+// The input in pieces of about `target` bytes, each compressed on its own (a
+// zstd frame that records its size, or a gzip member), one after the other.
+// A piece ends just after a line feed, the first at or after `target` bytes,
+// if there is one before 2 * target: NDJSON then comes in frames of whole
+// lines, which the streams read in blocks (plan_blocks) on several threads.
+// gzip, gunzip and zstd -d read the concatenation as one file.
+
+// The ends of the pieces of [0, n): ends.back() == n. Empty input is one
+// empty piece, so that the output is a valid (empty) file.
+inline std::vector<size_t> plan_pieces(const char *in, size_t n, size_t target) {
+  std::vector<size_t> ends;
+  if (n == 0) {
+    ends.push_back(0);
+    return ends;
+  }
+  target = std::max<size_t>(target, 1);
+  size_t pos = 0;
+  while (pos < n) {
+    size_t want = n - pos <= target ? n : pos + target;
+    size_t end = want;
+    if (want < n) {
+      size_t limit = n - want <= target ? n : want + target;
+      const void *nl = memchr(in + want - 1, '\n', limit - (want - 1));
+      if (nl != nullptr) {
+        end = size_t(static_cast<const char *>(nl) - in) + 1;
+      }
+    }
+    ends.push_back(end);
+    pos = end;
+  }
+  return ends;
+}
+
+// Calls work(state, i) for i in [0, count) on up to `threads` threads, each
+// with a State of its own, until a call returns false. Without the GIL.
+template <class State, class F> bool parallel_each(size_t count, size_t threads, F &&work) {
+  std::atomic<size_t> next{0};
+  std::atomic<bool> failed{false};
+  auto run = [&]() {
+    try {
+      State st;
+      for (;;) {
+        size_t i = next.fetch_add(1);
+        if (i >= count || failed.load(std::memory_order_relaxed)) {
+          break;
+        }
+        if (!work(st, i)) {
+          failed.store(true);
+        }
+      }
+    } catch (...) { // std::bad_alloc
+      failed.store(true);
+    }
+  };
+  std::vector<std::thread> helpers;
+#if !defined(__EMSCRIPTEN__) || defined(__EMSCRIPTEN_PTHREADS__)
+  size_t n = std::min(threads, count);
+  for (size_t t = 1; t < n; t++) {
+    try {
+      helpers.emplace_back(run);
+    } catch (...) {
+      break;
+    }
+  }
+#else
+  (void)threads;
+#endif
+  run();
+  for (std::thread &h : helpers) {
+    h.join();
+  }
+  return !failed.load();
+}
+
+struct ZstdCompressor {
+  ZSTD_CCtx *ctx = ZSTD_createCCtx();
+  ~ZstdCompressor() { ZSTD_freeCCtx(ctx); }
+};
+
+struct GzipCompressor {
+  libdeflate_compressor *c = nullptr;
+  int level = -1;
+  ~GzipCompressor() { libdeflate_free_compressor(c); }
+};
+
+// The n bytes at in compressed (zstd if `zstd`, else gzip) at `level`, into
+// *out; false if memory ran out. Without the GIL.
+inline bool compress_pieces(const char *in, size_t n, bool zstd, int level, size_t target,
+                            size_t threads, std::vector<std::vector<char>> &out) {
+  std::vector<size_t> ends = plan_pieces(in, n, target);
+  out.assign(ends.size(), std::vector<char>());
+  auto begin = [&](size_t i) { return i == 0 ? size_t(0) : ends[i - 1]; };
+  if (zstd) {
+    return parallel_each<ZstdCompressor>(ends.size(), threads, [&](ZstdCompressor &z, size_t i) {
+      if (z.ctx == nullptr ||
+          ZSTD_isError(ZSTD_CCtx_setParameter(z.ctx, ZSTD_c_compressionLevel, level))) {
+        return false;
+      }
+      size_t len = ends[i] - begin(i);
+      std::vector<char> &o = out[i];
+      o.resize(ZSTD_compressBound(len));
+      size_t r = ZSTD_compress2(z.ctx, o.data(), o.size(), in + begin(i), len);
+      if (ZSTD_isError(r)) {
+        return false;
+      }
+      o.resize(r);
+      o.shrink_to_fit();
+      return true;
+    });
+  }
+  return parallel_each<GzipCompressor>(ends.size(), threads, [&](GzipCompressor &g, size_t i) {
+    if (g.c == nullptr) {
+      g.c = libdeflate_alloc_compressor(level);
+      if (g.c == nullptr) {
+        return false;
+      }
+    }
+    size_t len = ends[i] - begin(i);
+    std::vector<char> &o = out[i];
+    o.resize(libdeflate_gzip_compress_bound(g.c, len));
+    size_t r = libdeflate_gzip_compress(g.c, in + begin(i), len, o.data(), o.size());
+    if (r == 0) {
+      return false;
+    }
+    o.resize(r);
+    o.shrink_to_fit();
+    return true;
+  });
+}
+
 } // namespace compressed
+
+// The n bytes at in compressed (see compress_pieces), as a new bytes
+// object, or nullptr with MemoryError. Releases the GIL while it compresses.
+inline PyObject *compress_buffer(const char *in, size_t n, bool zstd, int level, size_t target,
+                                 size_t threads) {
+  std::vector<std::vector<char>> pieces;
+  bool ok;
+  Py_BEGIN_ALLOW_THREADS
+  try {
+    ok = compressed::compress_pieces(in, n, zstd, level, target, threads, pieces);
+  } catch (...) {
+    ok = false;
+  }
+  Py_END_ALLOW_THREADS
+  if (!ok) {
+    return PyErr_NoMemory();
+  }
+  size_t total = 0;
+  for (const auto &p : pieces) {
+    total += p.size();
+  }
+  PyObject *r = PyBytes_FromStringAndSize(nullptr, Py_ssize_t(total));
+  if (r == nullptr) {
+    return nullptr;
+  }
+  char *dst = PyBytes_AS_STRING(r);
+  for (const auto &p : pieces) {
+    if (!p.empty()) {
+      memcpy(dst, p.data(), p.size());
+      dst += p.size();
+    }
+  }
+  return r;
+}
 
 // The decompressed bytes of the n bytes at in (gzip or zstd, as detected),
 // as a new bytes object, or nullptr with ValueError (MemoryError). Releases

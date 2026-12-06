@@ -40,9 +40,10 @@ Against the standard `json` module, `loads` is 3.5 times faster and `parse`
   `msgpack_to_json` convert directly, without building Python objects.
 * **Minify without parsing.** `minify` strips insignificant whitespace
   and returns `bytes`, without building Python objects.
-* **Compressed input.** gzip and zstd are recognized and decompressed
-  without a setting. zstd files made of many frames decompress on many
-  threads.
+* **Compressed input and output.** gzip and zstd are recognized and
+  decompressed without a setting. `compress` and `dumpb_many(...,
+  compress="zstd")` write zstd in many frames on many threads (21.7 GB/s on
+  64 cores), which then decompress on many threads.
 * **Everywhere.** No dependencies; wheels for Linux (x64 and ARM), macOS
   (Intel and Apple silicon) and Windows, Python 3.10 to 3.15, including
   free-threaded Python, and for Pyodide (WebAssembly).
@@ -350,21 +351,10 @@ results and errors are then the same as for the uncompressed input.
   place in the output when it records its decompressed size. Skippable frames
   are ignored. The `zstd` command line writes one frame, which takes one
   thread. To get files that decompress in parallel, write NDJSON in frames
-  of a few hundred KiB of whole lines:
-
-  ```python
-  from compression import zstd   # Python 3.14; or the zstandard package
-
-  def write_zstd_frames(path, ndjson: bytes, frame=256 << 10):
-      with open(path, "wb") as out:
-          pos = 0
-          while pos < len(ndjson):
-              end = ndjson.find(b"\n", min(pos + frame, len(ndjson)) - 1) + 1 or len(ndjson)
-              out.write(zstd.compress(ndjson[pos:end]))
-              pos = end
-  ```
-
-  The result is still an ordinary `.zst` file: `zstd -d` reads it, at about
+  of a few hundred KiB of whole lines, as `compress` and
+  `dumpb_many(..., compress="zstd")` do (see
+  [Compressed output](#compressed-output-compress-and-compress)). The
+  result is still an ordinary `.zst` file: `zstd -d` reads it, at about
   the size of a single-frame file (6% larger with 256 KiB frames on
   repetitive NDJSON). `pzstd` also writes many frames. Its frames do not
   record their size, so they are decompressed in parallel into buffers of
@@ -375,6 +365,57 @@ results and errors are then the same as for the uncompressed input.
 `max_size`, it stops with `ValueError` as soon as the output would exceed
 that size, which protects against decompression bombs from untrusted
 sources. The other functions set no limit.
+
+### Compressed output: `compress` and `compress=`
+
+`compress` writes zstd or gzip on several threads, in the layout that the
+functions above read fastest. `dumpb_many` and `dumpb_arrow`, which write
+NDJSON, take `compress=` to do the same with their output:
+
+```python
+blob = fastsimdjson.dumpb_many(records, compress="zstd", threads=16)
+with open("events.ndjson.zst", "wb") as f:
+    f.write(blob)
+
+fastsimdjson.compress(ndjson, "gzip", level=9, threads=8)
+fastsimdjson.dumpb_arrow(table, compress="zstd", level=19, threads=32)
+```
+
+`compress(data, /, format="zstd", *, level=None, threads=None,
+frame_size=None)` takes `bytes`, `bytearray`, `memoryview` or `str` (as
+UTF-8). It cuts the data into pieces of about `frame_size` bytes (256 KiB
+by default), each ending just after a line feed (the first after
+`frame_size` bytes, if there is one within twice that size), and
+compresses each piece on its own: a zstd frame that records its size, or a
+gzip member. The pieces are compressed on `threads` threads, with the GIL
+released, on any Python, and the output does not depend on the number of
+threads. `level` is the zstd level (from -131072 to 22, 3 by default) or
+the gzip level (0 to 12, 6 by default; libdeflate's levels, where 10 to 12
+compress more than zlib can).
+
+The output is an ordinary `.zst` or `.gz` file, which `zstd -d`, `gzip -d`,
+`gzip.decompress` and `compression.zstd.decompress` read. fastsimdjson
+reads the zstd output on several threads, and the NDJSON in it in a single
+pass (see above). gzip output is still read on one thread: a gzip member
+does not record where it ends.
+
+`dumpb_many(records, ..., compress=None, level=None, frame_size=None)` and
+`dumpb_arrow(data, ..., compress=None, level=None, frame_size=None)` write
+their NDJSON, then compress it as `compress` does, on the threads of
+`threads=`.
+
+On the 812 MB of NDJSON of the benchmarks (Intel Xeon Gold 6548N, Python
+3.14), in GB/s of input, against `gzip.compress` (level 6) and
+`compression.zstd.compress` (level 3), which use one thread:
+
+| format | standard library | MB | `compress`, 1 thread | 8 | 32 | 64 | MB |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| gzip | 0.14 | 57.2 | 0.26 | 2.08 | 7.50 | **8.27** | 56.3 |
+| zstd | 0.84 | 59.7 | 0.91 | 6.64 | 19.8 | **21.7** | 60.6 |
+
+The output in 256 KiB pieces is about as small as the standard library's
+(1.5% larger for zstd, 1.6% smaller for gzip with libdeflate). The command
+is `THREADS=1,8,32,64 python bench_compressed.py compress data.ndjson`.
 
 ### Remote input: `fetch` and `load_url`
 
@@ -1355,6 +1396,7 @@ The benchmark is `bench_compressed.py`:
 ```
 python bench_compressed.py sizes data.ndjson
 THREADS=1,8,32,64 python bench_compressed.py decompress data.ndjson
+THREADS=1,8,32,64 python bench_compressed.py compress data.ndjson
 THREADS=1,8,32,64 python bench_compressed.py arrow data.ndjson
 THREADS=1,8,32,64 python3.14t bench_compressed.py streams data.ndjson
 python bench_compressed.py documents simdjson-data/jsonexamples/*.json

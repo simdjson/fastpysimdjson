@@ -2,6 +2,7 @@
 
     python bench_compressed.py sizes data.ndjson
     THREADS=1,8,32,64 python bench_compressed.py decompress data.ndjson
+    THREADS=1,8,32,64 python bench_compressed.py compress data.ndjson
     THREADS=1,8,32,64 python3.14t bench_compressed.py streams data.ndjson
     THREADS=1,8,32,64 python bench_compressed.py arrow data.ndjson
     python bench_compressed.py documents file.json...
@@ -17,6 +18,9 @@ writers produce). Needs compression.zstd (Python 3.14).
   several threads), with the collector disabled. The query counts the
   records whose "active" is true and "score" positive, reading only those
   two fields (fields=).
+* compress: the standard library (gzip.compress, compression.zstd.compress;
+  one thread) against fastsimdjson.compress, at the default levels (gzip 6,
+  zstd 3), with the compressed size.
 * arrow: loads_arrow and json_to_msgpack(ndjson=True).
 * documents: loads of each file, then of the file in gzip, against
   json.loads(gzip.decompress(...)).
@@ -112,6 +116,20 @@ def decompress(path):
             *(gbs(best(lambda: fastsimdjson.decompress(data, threads=t), len(raw))) for t in THREADS))
 
 
+def compress(path):
+    with open(path, "rb") as f:
+        raw = f.read()
+    header("format", "MB", "stdlib", "MB", *(f"`compress`, {t}" for t in THREADS))
+    for fmt, stdlib in (("gzip", lambda d: gzip.compress(d, 6)), ("zstd", zstd.compress)):
+        std_out = stdlib(raw)
+        std = best(lambda: stdlib(raw), len(raw), 1)
+        ours = fastsimdjson.compress(raw, fmt)
+        assert fastsimdjson.decompress(ours) == raw
+        row(fmt, f"{len(std_out) / 1e6:.1f}", gbs(std), f"{len(ours) / 1e6:.1f}",
+            *(gbs(best(lambda: fastsimdjson.compress(raw, fmt, threads=t), len(raw)))
+              for t in THREADS))
+
+
 def query(data, t):
     """The number of active records with a positive score."""
     hits = fastsimdjson.map_many(
@@ -178,5 +196,6 @@ if __name__ == "__main__":
     if command == "documents":
         documents(args)
     else:
-        {"sizes": sizes, "decompress": decompress, "streams": streams, "arrow": arrow}[command](
+        {"sizes": sizes, "decompress": decompress, "compress": compress, "streams": streams,
+         "arrow": arrow}[command](
             args[0])
