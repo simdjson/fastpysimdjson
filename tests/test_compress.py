@@ -57,6 +57,41 @@ def test_inputs(fmt):
         assert (gzip.decompress(c) if fmt == "gzip" else zstd.decompress(c) if zstd else raw) == raw
 
 
+@pytest.mark.parametrize("fmt", ["zstd", "gzip"])
+def test_mutable_input_changed_meanwhile(fmt):
+    # compress releases the GIL: a bytearray (or a writable memoryview of
+    # one) that another thread rewrites is compressed from a copy, so the
+    # output is one whole version of it.
+    import sys
+    import threading
+
+    if not getattr(sys, "_is_gil_enabled", lambda: True)():
+        pytest.skip("a copy taken while another thread writes is a race without the GIL")
+    versions = [NDJSON, NDJSON.replace(b'"i"', b'"j"')]
+    buf = bytearray(versions[0])
+    stop = threading.Event()
+
+    def flip():
+        k = 0
+        while not stop.is_set():
+            k ^= 1
+            buf[:] = versions[k]  # same size: whole, under the GIL
+
+    t = threading.Thread(target=flip)
+    t.start()
+    try:
+        for data in (buf, memoryview(buf)):
+            for _ in range(5):
+                out = fastsimdjson.compress(data, fmt, threads=4)
+                assert fastsimdjson.decompress(out) in versions
+    finally:
+        stop.set()
+        t.join()
+    assert fastsimdjson.compress(memoryview(NDJSON).toreadonly(), fmt) == fastsimdjson.compress(
+        NDJSON, fmt
+    )
+
+
 @needs_zstd
 def test_frames_of_whole_lines():
     c = fastsimdjson.compress(NDJSON, threads=4)
