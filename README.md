@@ -530,19 +530,22 @@ the peak resident size of the process:
 
 | input | free-threaded, 64 threads | memory (MB) | Python 3.14, 1 thread | memory (MB) |
 | --- | ---: | ---: | ---: | ---: |
-| `open(path, "rb").read()`, then `count_many` | 3.88 | 3414 | 0.96 | 3191 |
-| `Path(path)`: mapped in place | **25.9** | 3372 | 1.13 | 3190 |
-| a pipe (no `fileno`): windows | 2.82 | 623 | 1.00 | 225 |
-| `Path(path + ".zst")`, written by `compress` | ZST_PATH |
-| the same zstd through a pipe | 2.53 | 726 | 0.63 | 229 |
-| `Path(path + ".gz")` (gzip, level 6) | 0.76 | 611 | 0.51 | 249 |
+| `open(path, "rb").read()`, then `count_many` | 3.98 | 3394 | 0.97 | 3192 |
+| `Path(path)`: mapped in place | **25.7** | 3366 | 1.10 | 3192 |
+| a pipe (no `fileno`): windows | 2.80 | 622 | 1.00 | 226 |
+| `Path(path + ".zst")`, written by `compress`: windows | 2.56 | 738 | 0.64 | 254 |
+| the same zstd through a pipe | 2.58 | 711 | 0.64 | 263 |
+| `Path(path + ".gz")` (gzip, level 6) | 0.76 | 603 | 0.52 | 249 |
 
 With windows, the memory does not grow with the input: it was the same
 for a file a quarter of the size. A mapped file counts as resident once
 read, but those pages belong to the file, and the system drops them when
-it needs the memory. Through a pipe, the speed is that of reading and
-copying the windows, and zstd frames are decompressed on up to 8 threads;
-gzip is decompressed on one thread, by `zlib`. The command is
+it needs the memory. In windows, the speed is that of reading and
+copying them, and zstd frames are decompressed on up to 8 threads; gzip is
+decompressed on one thread, by `zlib`. When the compressed file fits in
+memory, reading it into `bytes` first is faster: `count_many` then reads
+its zstd frames in blocks on all the threads (22 GB/s, see
+[Filtering](#filtering-where-and-count_many)). The command is
 `THREADS=64 python3.14t bench_sources.py data.ndjson`.
 
 ### `loads_many` and `parse_many`: streams of documents
