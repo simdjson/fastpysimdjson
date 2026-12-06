@@ -4958,6 +4958,9 @@ using simdjson::dom::document_stream;
 
 PyTypeObject *StreamType = nullptr;
 PyObject *json_raw_decode = nullptr; // json._default_decoder.raw_decode
+// raw_decode of a json decoder that keeps the first value of a repeated key,
+// as fields= and where= read them (see _first_keys).
+PyObject *json_first_raw_decode = nullptr;
 
 struct StreamObject {
   PyObject_HEAD
@@ -5228,21 +5231,36 @@ PyObject *stream_fallback(StreamObject *s) {
     return nullptr;
   }
   s->active = false; // resume with simdjson after this document
+  PyObject *keyed = nullptr; // where= and fields=: the first of repeated keys
+  if (s->where != nullptr || s->fields != nullptr) {
+    PyObject *k = PyObject_CallFunction(json_first_raw_decode, "On", text, start);
+    if (k == nullptr) {
+      Py_DECREF(value);
+      reraise_decode_error();
+      return nullptr;
+    }
+    keyed = Py_NewRef(PyTuple_GET_ITEM(k, 0));
+    Py_DECREF(k);
+  }
   if (s->where != nullptr) {
-    int m = where_match_py(value, *s->where);
+    int m = where_match_py(keyed, *s->where);
     if (m <= 0) {
       Py_DECREF(value);
+      Py_DECREF(keyed);
       return m < 0 ? nullptr : kSkipped;
     }
   }
   if (s->count_only) {
+    Py_XDECREF(keyed);
     return value;
   }
   if (s->fields != nullptr) {
-    PyObject *v = extract_fields_py(value, *s->fields);
+    PyObject *v = extract_fields_py(keyed, *s->fields);
     Py_DECREF(value);
+    Py_DECREF(keyed);
     return v;
   }
+  Py_XDECREF(keyed);
   if (s->plan != nullptr) {
     PyObject *v = typed_convert(value, s->plan);
     Py_DECREF(value);
@@ -9126,6 +9144,20 @@ int exec_fastsimdjson(PyObject *module) {
   // fetch and load_url: a few lines of Python over urllib.request, which is
   // imported on the first call, not with the module.
   static const char url_source[] = R"PY(
+def _first_keys(pairs):
+    """An object of json with the first value of a repeated key, as fields=
+    and where= read them (simdjson and at_pointer do too)."""
+    d = {}
+    for k, v in pairs:
+        d.setdefault(k, v)
+    return d
+
+def _first_keys_decoder():
+    import json
+    return json.JSONDecoder(object_pairs_hook=_first_keys)
+
+_first_keys_decoder = _first_keys_decoder()
+
 def open_url(url, *, headers=None, timeout=None):
     """open_url(url, *, headers=None, timeout=None)
 
@@ -9450,6 +9482,12 @@ def _many_source(kind, fn, src, kwargs):
       return -1;
     }
     Py_INCREF(g_many_source); // kept: the module is never unloaded
+    PyObject *decoder = PyDict_GetItemString(globals, "_first_keys_decoder"); // borrowed
+    json_first_raw_decode =
+        decoder != nullptr ? PyObject_GetAttrString(decoder, "raw_decode") : nullptr;
+    if (json_first_raw_decode == nullptr) {
+      return -1;
+    }
   }
   // isinstance(x, Mapping) / isinstance(x, Sequence) hold for the views.
   if (register_abc("Mapping", ObjectType) < 0 || register_abc("Sequence", ArrayType) < 0 ||
