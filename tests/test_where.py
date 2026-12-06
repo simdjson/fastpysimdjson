@@ -229,8 +229,9 @@ def test_where_with_type():
 
 
 def test_where_json_fallback():
-    # Documents that simdjson rejects and json accepts are checked as Python
-    # values: integers beyond 64 bits, numbers out of the range of a double.
+    # Integers beyond 64 bits (on the tape, as digits) and numbers out of the
+    # range of a double (rejected by simdjson, accepted by json, checked as
+    # Python values).
     text = (
         '{"a": 123456789012345678901234567890}\n'
         '{"a": 5}\n'
@@ -250,6 +251,23 @@ def test_where_json_fallback():
         expected = [d for d in docs if matches(d, where)]
         assert list(fastsimdjson.loads_many(text, where=where)) == expected, where
         assert fastsimdjson.count_many(text, where=where) == len(expected), where
+
+
+def test_where_huge_integers_against_floats():
+    # Integers beyond 64 bits stay on the tape (as digits); against a float
+    # that is not an integer they compare exactly, even past the range of a
+    # double: 10**400 is less than inf, and -10**400 greater than -inf.
+    ints = [10**400, -(10**400), 10**30, -(10**30), 2**64, -(2**63) - 1]
+    text = "".join(f'{{"a": {i}}}\n' for i in ints)
+    docs = [json.loads(line) for line in text.splitlines()]
+    for operand in (math.inf, -math.inf, math.nan, 2.5, -2.5, 1e300, -1e300, 1e400 / 1e400):
+        for op in ("==", "!=", "<", "<=", ">", ">="):
+            where = {"/a": (op, operand)}
+            expected = [d for d in docs if matches(d, where)]
+            assert list(fastsimdjson.loads_many(text, where=where)) == expected, where
+            assert fastsimdjson.count_many(text, where=where) == len(expected), where
+    assert fastsimdjson.count_many(text, where={"/a": math.inf}) == 0
+    assert fastsimdjson.count_many(text, where={"/a": ("<", math.inf)}) == len(ints)
 
 
 def test_where_mapping():

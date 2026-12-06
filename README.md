@@ -712,9 +712,9 @@ returns the number of documents that satisfy `where` (all of them without
 it). With the formats `"whitespace"` and `"lines"`, `count_many`, and
 `loads_many` or `map_many` with `fields=`, read the documents with simdjson's
 On-Demand API, as `fields=` does: the values that no pointer reaches are
-skipped without being checked. A document that only `json` accepts (an
-integer beyond 64 bits, for example) is checked after `json` decodes it,
-with the same result.
+skipped without being checked. A document that only `json` accepts (a
+number that overflows a double, such as `1e999999`, for example) is checked
+after `json` decodes it, with the same result.
 
 On 812 MB of NDJSON (5 million records of 162 bytes), counting the active
 records with a positive score, on an Intel Xeon Gold 6548N (free-threaded
