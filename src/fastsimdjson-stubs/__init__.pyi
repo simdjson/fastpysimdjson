@@ -15,6 +15,17 @@ _Input = str | bytes | bytearray | memoryview
 _Format = Literal["whitespace", "lines", "json_seq", "comma", "array"]
 _Fields = str | Sequence[str]
 _Compression = Literal["zstd", "gzip"]
+# where=: {JSON pointer: condition}, all of which must hold, or a list of
+# such mappings, one of which must hold.
+_WhereScalar = bool | int | float | str | None
+_WhereOp = (
+    tuple[Literal["==", "!=", "<", "<=", ">", ">="], _WhereScalar]
+    | tuple[Literal["in", "not in"], Iterable[_WhereScalar]]
+    | tuple[Literal["exists"], bool]
+    | tuple[Literal["startswith"], str]
+)
+_WhereCondition = _WhereScalar | _WhereOp | list[_WhereOp]
+_Where = Mapping[str, _WhereCondition] | Sequence[Mapping[str, _WhereCondition]]
 
 class _ArrowSchemaExportable(Protocol):
     def __arrow_c_schema__(self) -> object: ...
@@ -192,6 +203,7 @@ def loads_many(
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
+    where: _Where | None = None,
     fields: _Fields | None = None,
     default: Any = None,
     type: None = None,
@@ -202,6 +214,7 @@ def loads_many(
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
+    where: _Where | None = None,
     fields: None = None,
     type: type[_T],
 ) -> Iterator[_T]: ...
@@ -211,6 +224,7 @@ def loads_many(
     *,
     format: _Format = "whitespace",
     batch_size: int = ...,
+    where: _Where | None = None,
     fields: _Fields | None = None,
     default: Any = None,
     type: Any = None,
@@ -222,6 +236,7 @@ def loads_many(
     format: _Format = "whitespace",
     batch_size: int = ...,
     threads: int | None,
+    where: _Where | None = None,
     fields: None = None,
     type: type[_T],
 ) -> list[_T]: ...
@@ -232,18 +247,36 @@ def loads_many(
     format: _Format = "whitespace",
     batch_size: int = ...,
     threads: int | None,
+    where: _Where | None = None,
     fields: _Fields | None = None,
     default: Any = None,
     type: Any = None,
 ) -> list[Any]: ...
 @overload
 def parse_many(
-    data: _Input, *, format: _Format = "whitespace", batch_size: int = ...
+    data: _Input,
+    *,
+    format: _Format = "whitespace",
+    batch_size: int = ...,
+    where: _Where | None = None,
 ) -> Iterator[Any]: ...
 @overload
 def parse_many(
-    data: _Input, *, format: _Format = "whitespace", batch_size: int = ..., threads: int | None
+    data: _Input,
+    *,
+    format: _Format = "whitespace",
+    batch_size: int = ...,
+    threads: int | None,
+    where: _Where | None = None,
 ) -> list[Any]: ...
+def count_many(
+    data: _Input,
+    *,
+    format: _Format = "whitespace",
+    batch_size: int = ...,
+    threads: int | None = None,
+    where: _Where | None = None,
+) -> int: ...
 def map_many(
     fn: Callable[[Any], _R],
     data: _Input,
@@ -253,6 +286,7 @@ def map_many(
     batch_size: int = ...,
     threads: int | None = None,
     lazy: bool = False,
+    where: _Where | None = None,
     fields: _Fields | None = None,
     default: Any = None,
     type: Any = None,
