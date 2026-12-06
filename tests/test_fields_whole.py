@@ -90,6 +90,24 @@ def test_json_fallback():
     assert fastsimdjson.loads(big, fields="/y") == json.loads(big)["y"]
 
 
+def test_json_fallback_first_key():
+    # A repeated key: the first value, as loads_many and the tape give it,
+    # also when only json accepts the document.
+    for raw in (
+        b'{"k": 1, "k": 1e999999, "a": {"x": 1, "x": 2}}',
+        b'{"k": 1, "k": 2, "a": {"x": 1, "x": 2}}',
+        '{"k": 1, "k": NaN, "a": {"x": 1, "x": 2}}',
+    ):
+        spec = ["/k", "/a/x"]
+        assert fastsimdjson.loads(raw, fields=spec) == (1, 1), raw
+        many = fastsimdjson.loads_many(raw, fields=spec, threads=1)
+        assert many == [(1, 1)], raw
+        assert fastsimdjson.loads(memoryview(raw.encode() if isinstance(raw, str) else raw),
+                                  fields="/k") == 1
+    # The whole document is still json's.
+    assert fastsimdjson.loads(b'{"k": 1, "k": 1e999999}') == {"k": float("inf")}
+
+
 def test_errors():
     # The whole document is validated, as with loads.
     for bad in (b'{"a": 1, "b": tru}', b'{"a": 1', b"", b'{"a": 1} x', b'{"a" 1}'):

@@ -121,6 +121,8 @@ using simdjson::dom::parser;
 PyObject *JSONDecodeError = nullptr;
 PyObject *json_JSONDecodeError = nullptr;
 PyObject *json_loads = nullptr;
+// json.loads with the first value of a repeated key (see _first_keys).
+PyObject *json_first_loads = nullptr;
 size_t g_page_size = 4096;
 
 // ---------------------------------------------------------------------------
@@ -720,14 +722,16 @@ void reraise_decode_error() {
 // simdjson rejected the document. json.loads decides the outcome: return its
 // value when it accepts the text, or raise its error (JSONDecodeError as our
 // subclass; any other exception, such as UnicodeDecodeError, unchanged).
-PyObject *fallback_loads(PyObject *original) {
+// With first_keys, an object keeps the first value of a repeated key, as
+// fields= reads it.
+PyObject *fallback_loads(PyObject *original, bool first_keys = false) {
   // json.loads does not accept memoryview.
   PyObject *arg = PyMemoryView_Check(original) ? PyBytes_FromObject(original)
                                                : Py_NewRef(original);
   if (arg == nullptr) {
     return nullptr;
   }
-  PyObject *parsed = PyObject_CallOneArg(json_loads, arg);
+  PyObject *parsed = PyObject_CallOneArg(first_keys ? json_first_loads : json_loads, arg);
   Py_DECREF(arg);
   if (parsed == nullptr) {
     reraise_decode_error();
@@ -1068,7 +1072,7 @@ PyObject *parse_fields(const char *buf, size_t len, PyObject *original, const Fi
   }
   if (parse_into(g_thread_parser.ptr->doc, buf, len)) {
     release_large_parser();
-    PyObject *value = fallback_loads(original);
+    PyObject *value = fallback_loads(original, true);
     if (value == nullptr) {
       return nullptr;
     }
@@ -9235,6 +9239,11 @@ def _first_keys_decoder():
 
 _first_keys_decoder = _first_keys_decoder()
 
+def _first_keys_loads(s):
+    """json.loads(s), with the first value of a repeated key."""
+    import json
+    return json.loads(s, object_pairs_hook=_first_keys)
+
 def open_url(url, *, headers=None, timeout=None):
     """open_url(url, *, headers=None, timeout=None)
 
@@ -9578,6 +9587,12 @@ def _many_source(kind, fn, src, kwargs):
     if (json_first_raw_decode == nullptr) {
       return -1;
     }
+    json_first_loads = PyDict_GetItemString(globals, "_first_keys_loads"); // borrowed
+    if (json_first_loads == nullptr) {
+      PyErr_SetString(PyExc_RuntimeError, "_first_keys_loads missing");
+      return -1;
+    }
+    Py_INCREF(json_first_loads); // kept: the module is never unloaded
   }
   // isinstance(x, Mapping) / isinstance(x, Sequence) hold for the views.
   if (register_abc("Mapping", ObjectType) < 0 || register_abc("Sequence", ArrayType) < 0 ||

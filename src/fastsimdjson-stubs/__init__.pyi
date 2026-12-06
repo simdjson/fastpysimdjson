@@ -100,9 +100,9 @@ OPT_UTC_Z: Final[int]
 @overload
 def loads(data: _Input, /, *, type: None = None) -> Any: ...
 @overload
-def loads(data: _Input, /, *, type: type[_T]) -> _T: ...
+def loads(data: _Input, /, *, type: type[_T], fields: None = None) -> _T: ...
 @overload
-def loads(data: _Input, /, *, type: Any) -> Any: ...
+def loads(data: _Input, /, *, type: Any, fields: None = None) -> Any: ...
 @overload
 def loads(
     data: _Input, /, *, type: None = None, fields: _Fields | None, default: Any = None
@@ -110,9 +110,13 @@ def loads(
 @overload
 def load(fp: SupportsRead[str | bytes], /, *, type: None = None) -> Any: ...
 @overload
-def load(fp: SupportsRead[str | bytes], /, *, type: type[_T]) -> _T: ...
+def load(
+    fp: SupportsRead[str | bytes], /, *, type: type[_T], fields: None = None
+) -> _T: ...
 @overload
-def load(fp: SupportsRead[str | bytes], /, *, type: Any) -> Any: ...
+def load(
+    fp: SupportsRead[str | bytes], /, *, type: Any, fields: None = None
+) -> Any: ...
 @overload
 def load(
     fp: SupportsRead[str | bytes],
@@ -125,9 +129,13 @@ def load(
 @overload
 def load_file(path: StrOrBytesPath, /, *, type: None = None) -> Any: ...
 @overload
-def load_file(path: StrOrBytesPath, /, *, type: type[_T]) -> _T: ...
+def load_file(
+    path: StrOrBytesPath, /, *, type: type[_T], fields: None = None
+) -> _T: ...
 @overload
-def load_file(path: StrOrBytesPath, /, *, type: Any) -> Any: ...
+def load_file(
+    path: StrOrBytesPath, /, *, type: Any, fields: None = None
+) -> Any: ...
 @overload
 def load_file(
     path: StrOrBytesPath, /, *, type: None = None, fields: _Fields | None, default: Any = None
@@ -214,6 +222,7 @@ def fetch(
     timeout: float | None = None,
     max_size: int | None = None,
 ) -> bytes: ...
+@overload
 def load_url(
     url: str | Request,
     *,
@@ -221,9 +230,31 @@ def load_url(
     timeout: float | None = None,
     max_size: int | None = None,
     threads: int | None = None,
-    type: Any = None,
+    type: None = None,
     fields: _Fields | None = None,
     default: Any = ...,
+) -> Any: ...
+@overload
+def load_url(
+    url: str | Request,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+    max_size: int | None = None,
+    threads: int | None = None,
+    type: type[_T],
+    fields: None = None,
+) -> _T: ...
+@overload
+def load_url(
+    url: str | Request,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+    max_size: int | None = None,
+    threads: int | None = None,
+    type: Any,
+    fields: None = None,
 ) -> Any: ...
 
 # Streams of documents: an iterator, or with threads= (even None) a list.
