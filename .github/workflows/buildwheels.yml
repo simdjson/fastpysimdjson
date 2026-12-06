@@ -76,3 +76,31 @@ jobs:
         with:
           user: __token__
           password: ${{ secrets.PYPI_API_TOKEN }}
+
+  github_release:
+    name: Create GitHub release
+    needs: [upload_pypi]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/')
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4 # the tagged commit
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # The notes: the message of the tagged commit (Release X.Y.Z: ...),
+      # then the pull requests merged since the previous tag.
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # %B: the subject and the body; a release commit is often a subject only.
+          git log -1 --format=%B HEAD > notes.md
+          gh release create "$TAG" dist/* --verify-tag \
+            --title "fastsimdjson ${TAG#v}" \
+            --notes-file notes.md --generate-notes
