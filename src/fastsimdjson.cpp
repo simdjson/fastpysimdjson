@@ -8710,6 +8710,19 @@ PyObject *compress(PyObject *, PyObject *args, PyObject *kwargs) {
   if (PyObject_GetBuffer(data, &view, PyBUF_SIMPLE) < 0) {
     return nullptr;
   }
+  if (!view.readonly) {
+    // compress_buffer releases the GIL: another thread could change a
+    // bytearray (or a writable memoryview) meanwhile. Compress a copy.
+    PyObject *copy = PyBytes_FromStringAndSize(static_cast<const char *>(view.buf), view.len);
+    PyBuffer_Release(&view);
+    if (copy == nullptr) {
+      return nullptr;
+    }
+    PyObject *r = compress_buffer(PyBytes_AS_STRING(copy), size_t(PyBytes_GET_SIZE(copy)), zstd,
+                                  lvl, frame, nthreads);
+    Py_DECREF(copy);
+    return r;
+  }
   PyObject *r = compress_buffer(static_cast<const char *>(view.buf), size_t(view.len), zstd, lvl,
                                 frame, nthreads);
   PyBuffer_Release(&view);
@@ -8860,7 +8873,8 @@ PyMethodDef methods[] = {
      METH_VARARGS | METH_KEYWORDS,
      "dumpb_arrow(data, /, *, write_nulls=True, threads=None, compress=None, level=None, "
      "frame_size=None)\n--\n\n"
-     "Arrow data (a pyarrow.Table, a polars.DataFrame...) as NDJSON bytes: one object per row."},
+     "Arrow data (a pyarrow.Table, a polars.DataFrame...) as NDJSON bytes: one object per row; "
+     "with compress ('zstd' or 'gzip'), those bytes compressed."},
     {"json_to_msgpack",
      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(json_to_msgpack)),
      METH_VARARGS | METH_KEYWORDS,
