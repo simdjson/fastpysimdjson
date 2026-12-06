@@ -210,3 +210,20 @@ def test_open_url_errors(server):
         fastsimdjson.open_url(url)
     with pytest.raises(urllib.error.HTTPError):
         fastsimdjson.open_url(server + "/missing")
+
+
+def test_load_url_fields(server):
+    url = route(server, "/fields.json", gzip.compress(RAW), "gzip")
+    assert fastsimdjson.load_url(url, fields="/b/c") == "é"
+    assert fastsimdjson.load_url(url, fields=["/a/2", "/z"], default=0) == ("x", 0)
+    assert fastsimdjson.load_url(url, fields=None) == DOC
+    assert fastsimdjson.load_url(url, type=dict) == DOC
+    SEEN.pop("/fields.json")
+    # Bad options are errors before the download.
+    with pytest.raises(TypeError, match="default requires fields"):
+        fastsimdjson.load_url(url, default=1)
+    with pytest.raises(ValueError, match="type cannot be combined"):
+        fastsimdjson.load_url(url, fields="/a", type=dict)
+    with pytest.raises(ValueError):
+        fastsimdjson.load_url(url, fields="a")
+    assert "/fields.json" not in SEEN

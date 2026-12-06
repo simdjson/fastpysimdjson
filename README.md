@@ -27,9 +27,9 @@ Against the standard `json` module, `loads` is 3.5 times faster and `parse`
   other typed values straight from the parser, with the types checked: 1.6
   to 2.1 times as fast as msgspec, 3.9 to 5.2 times as fast as pydantic.
 * **Only what you need.** `parse` gives lazy views and builds only the
-  values you read; `fields=` extracts only some fields from each document of
-  a stream, and `where=` keeps only the documents that match a condition,
-  checked before any Python object is made.
+  values you read; `fields=` extracts only some fields from a document or
+  from each document of a stream, and `where=` keeps only the documents
+  that match a condition, checked before any Python object is made.
 * **Many threads.** On free-threaded Python, streams of documents (NDJSON,
   JSON Lines) are read and written on many threads: up to 21 GB/s on 64
   cores. Arrow and MessagePack conversions release the GIL and use many
@@ -98,6 +98,26 @@ parsed with `json.loads`. If that succeeds, `loads` returns its value (this
 is how a number that overflows a double becomes `inf`). If it raises
 `JSONDecodeError`, the exception is re-raised with Python's message and byte
 position. Any other exception from `json.loads` propagates.
+
+When you need only a few values, `fields=` returns them without building
+the rest of the document:
+
+```python
+fastsimdjson.loads(data, fields="/search_metadata/count")
+# the value at the JSON Pointer
+fastsimdjson.loads(data, fields=["/statuses/0/id", "/statuses/0/lang"], default="?")
+# a tuple of the values at the pointers; default for a pointer that leads nowhere
+```
+
+`fields=` and `default=` work as in [`loads_many`](#only-some-fields-fields),
+on `loads`, `load`, `load_file` and `load_url`. Unlike `loads_many`, they
+parse and validate the whole document, so an invalid document is an
+error as with `loads`; only the values found become Python objects. On
+`twitter.json`, with a few pointers, `loads` with `fields=` takes 124 µs
+against 394 µs for the whole document, about the time of `parse`. To read
+many values from the elements of one array, `parse` is faster: each
+pointer walks the array from its start. `fields=` cannot be combined with
+`type=`.
 
 ### `parse`: lazy views
 
@@ -441,9 +461,10 @@ rows = fastsimdjson.loads_many(data, threads=8)
   stacked) raises `ValueError`. A compressed file sent as is (say, a
   `.json.gz` without a `Content-Encoding`) is recognized from its first
   bytes like any other input.
-* `load_url(url, *, headers=None, timeout=None, max_size=None, threads=None)`
-  is `loads(fetch(url))`: it decompresses the body, zstd frames on up to
-  `threads` threads, and parses it.
+* `load_url(url, *, headers=None, timeout=None, max_size=None, threads=None,
+  type=None, fields=None, default=None)` is `loads(fetch(url))`: it
+  decompresses the body, zstd frames on up to `threads` threads, and parses
+  it, with `type`, `fields` and `default` as in `loads`.
 * `max_size` stops with `ValueError` when the body exceeds that many bytes.
   In `load_url`, it also bounds the decompressed size, to guard against
   decompression bombs from untrusted servers.
@@ -641,7 +662,8 @@ fastsimdjson.map_many(count, data, threads=64,
                               "/payload/pull_request/base/repo/language"])
 ```
 
-`loads_many` and `map_many` accept `fields`: a JSON Pointer (RFC 6901), or a
+`loads_many` and `map_many` accept `fields`, as do `loads`, `load`,
+`load_file` and `load_url` for one document: a JSON Pointer (RFC 6901), or a
 list or tuple of them. Each document then becomes the value at the pointer,
 or a tuple of the values at the pointers, in order. A value that is an
 object or an array is built in full. A pointer that leads nowhere (a
