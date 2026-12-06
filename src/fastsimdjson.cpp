@@ -1346,7 +1346,7 @@ bool compile_pointer(PyObject *arg, std::vector<FieldStep> &path) {
   const char *p = PyUnicode_Check(arg) ? PyUnicode_AsUTF8AndSize(arg, &plen) : nullptr;
   if (p == nullptr) {
     if (!PyErr_Occurred()) {
-      PyErr_Format(PyExc_TypeError, "fields must be JSON pointers (str), not %.200s",
+      PyErr_Format(PyExc_TypeError, "JSON pointers must be str, not %.200s",
                    Py_TYPE(arg)->tp_name);
     }
     return false;
@@ -2025,9 +2025,16 @@ int cmp_number(const WhereRead &x, const WhereValue &v) {
     if (!v.digits.empty()) { // an int, or a float with an integer value: exactly
       return cmp_decimal(x.s, x.len, v.digits.data(), v.digits.size());
     }
-    std::string digits(x.s, x.len); // another float: as a double
-    double a = strtod(digits.c_str(), nullptr);
-    return cmp_d_d(a, v.d);
+    // Another float: NaN, an infinity, or one with a fraction, so smaller
+    // than 2^53 in magnitude, while x is at least 2^63. (As a double, an
+    // integer of 309 digits or more would be infinite, and equal to inf.)
+    if (std::isnan(v.d)) {
+      return 2;
+    }
+    if (std::isinf(v.d)) {
+      return v.d > 0 ? -1 : 1;
+    }
+    return x.len > 0 && x.s[0] == '-' ? -1 : 1;
   }
   int r;
   if (x.k == 'l') {
