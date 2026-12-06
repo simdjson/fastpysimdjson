@@ -104,17 +104,34 @@ def loads(data: _Input, /, *, type: type[_T]) -> _T: ...
 @overload
 def loads(data: _Input, /, *, type: Any) -> Any: ...
 @overload
+def loads(
+    data: _Input, /, *, type: None = None, fields: _Fields | None, default: Any = None
+) -> Any: ...
+@overload
 def load(fp: SupportsRead[str | bytes], /, *, type: None = None) -> Any: ...
 @overload
 def load(fp: SupportsRead[str | bytes], /, *, type: type[_T]) -> _T: ...
 @overload
 def load(fp: SupportsRead[str | bytes], /, *, type: Any) -> Any: ...
 @overload
+def load(
+    fp: SupportsRead[str | bytes],
+    /,
+    *,
+    type: None = None,
+    fields: _Fields | None,
+    default: Any = None,
+) -> Any: ...
+@overload
 def load_file(path: StrOrBytesPath, /, *, type: None = None) -> Any: ...
 @overload
 def load_file(path: StrOrBytesPath, /, *, type: type[_T]) -> _T: ...
 @overload
 def load_file(path: StrOrBytesPath, /, *, type: Any) -> Any: ...
+@overload
+def load_file(
+    path: StrOrBytesPath, /, *, type: None = None, fields: _Fields | None, default: Any = None
+) -> Any: ...
 
 # Lazy views: an Object, an Array, or a plain value for a scalar root.
 def parse(data: _Input, /) -> Any: ...
@@ -204,6 +221,9 @@ def load_url(
     timeout: float | None = None,
     max_size: int | None = None,
     threads: int | None = None,
+    type: Any = None,
+    fields: _Fields | None = None,
+    default: Any = ...,
 ) -> Any: ...
 
 # Streams of documents: an iterator, or with threads= (even None) a list.

@@ -1051,43 +1051,112 @@ PyObject *parse_typed(const char *buf, size_t len, PyObject *original, PyObject 
   return res;
 }
 
-// The type= keyword of a function that takes one positional argument: a
-// new reference to the plan of the type, Py_None for type=None or no
-// type, nullptr after an error.
-PyObject *take_type(const char *fname, Py_ssize_t nargs, PyObject *const *args,
-                    PyObject *kwnames) {
+// fields= (see compile_fields, defined below with the streams).
+struct Fields;
+Fields *compile_fields(PyObject *spec, PyObject *dflt);
+void free_fields(Fields *f);
+PyObject *extract_fields_gc_paused(const document &doc, const Fields &f);
+PyObject *extract_fields_py(PyObject *value, const Fields &f);
+
+// loads(data, fields=...): the values at the pointers of the document.
+// The document is parsed (and validated) in full; only the values found
+// become Python objects. A document that simdjson rejects goes to json, as
+// with loads, and the fields are taken from its value.
+PyObject *parse_fields(const char *buf, size_t len, PyObject *original, const Fields &f) {
+  if (!ensure_parser()) {
+    return nullptr;
+  }
+  if (parse_into(g_thread_parser.ptr->doc, buf, len)) {
+    release_large_parser();
+    PyObject *value = fallback_loads(original);
+    if (value == nullptr) {
+      return nullptr;
+    }
+    PyObject *r = extract_fields_py(value, f);
+    Py_DECREF(value);
+    return r;
+  }
+  PyObject *r = extract_fields_gc_paused(g_thread_parser.ptr->doc, f);
+  release_large_parser();
+  return r;
+}
+
+// The keywords of loads, load and load_file: type=, fields= and default=.
+struct LoadOptions {
+  PyObject *plan = nullptr; // a new reference: the type's plan, or Py_None
+  Fields *fields = nullptr; // owned: fields=, or nullptr
+
+  ~LoadOptions() {
+    Py_XDECREF(plan);
+    free_fields(fields);
+  }
+};
+
+// Reads the keywords of a function that takes one positional argument;
+// false after an error.
+bool take_options(const char *fname, Py_ssize_t nargs, PyObject *const *args,
+                  PyObject *kwnames, LoadOptions &o) {
   if (nargs != 1) {
     PyErr_Format(PyExc_TypeError, "%s() takes exactly one positional argument (%zd given)",
                  fname, nargs);
-    return nullptr;
+    return false;
   }
-  PyObject *type = Py_None;
+  PyObject *type = Py_None, *spec = Py_None, *dflt = nullptr;
   if (kwnames != nullptr) {
     for (Py_ssize_t k = 0; k < PyTuple_GET_SIZE(kwnames); k++) {
       PyObject *name = PyTuple_GET_ITEM(kwnames, k);
-      if (PyUnicode_CompareWithASCIIString(name, "type") != 0) {
+      if (PyUnicode_CompareWithASCIIString(name, "type") == 0) {
+        type = args[nargs + k];
+      } else if (PyUnicode_CompareWithASCIIString(name, "fields") == 0) {
+        spec = args[nargs + k];
+      } else if (PyUnicode_CompareWithASCIIString(name, "default") == 0) {
+        dflt = args[nargs + k];
+      } else {
         PyErr_Format(PyExc_TypeError, "%s() got an unexpected keyword argument '%U'", fname,
                      name);
-        return nullptr;
+        return false;
       }
-      type = args[nargs + k];
     }
   }
-  return type == Py_None ? Py_NewRef(Py_None) : get_plan(type);
+  if (spec == Py_None) {
+    if (dflt != nullptr) {
+      PyErr_SetString(PyExc_TypeError, "default requires fields");
+      return false;
+    }
+  } else if (type != Py_None) {
+    PyErr_SetString(PyExc_ValueError, "type cannot be combined with fields");
+    return false;
+  } else {
+    o.fields = compile_fields(spec, dflt);
+    if (o.fields == nullptr) {
+      return false;
+    }
+  }
+  o.plan = type == Py_None ? Py_NewRef(Py_None) : get_plan(type);
+  return o.plan != nullptr;
 }
 
-// Parses data (a new reference, or nullptr after an error) with the plan
-// (Py_None: no type), then releases both.
-PyObject *typed_parse_and_release(PyObject *data, PyObject *plan) {
+// Parses data (a new reference, or nullptr after an error) with the
+// options, then releases it.
+PyObject *parse_with_options(PyObject *data, const LoadOptions &o) {
   PyObject *r = nullptr;
-  if (data != nullptr) {
-    r = plan == Py_None ? with_input_f(data, parse_buffer)
-                        : with_input_f(data, [plan](const char *b, size_t n, PyObject *o) {
-                            return parse_typed(b, n, o, plan);
-                          });
+  if (data == nullptr) {
+    return nullptr;
   }
-  Py_XDECREF(data);
-  Py_DECREF(plan);
+  if (o.fields != nullptr) {
+    const Fields &f = *o.fields;
+    r = with_input_f(data, [&f](const char *b, size_t n, PyObject *x) {
+      return parse_fields(b, n, x, f);
+    });
+  } else if (o.plan == Py_None) {
+    r = with_input_f(data, parse_buffer);
+  } else {
+    PyObject *plan = o.plan;
+    r = with_input_f(data, [plan](const char *b, size_t n, PyObject *x) {
+      return parse_typed(b, n, x, plan);
+    });
+  }
+  Py_DECREF(data);
   return r;
 }
 
@@ -1095,11 +1164,11 @@ PyObject *loads(PyObject *, PyObject *const *args, Py_ssize_t nargs, PyObject *k
   if (nargs == 1 && kwnames == nullptr) {
     return with_input<parse_buffer>(args[0]);
   }
-  PyObject *plan = take_type("loads", nargs, args, kwnames);
-  if (plan == nullptr) {
+  LoadOptions o;
+  if (!take_options("loads", nargs, args, kwnames, o)) {
     return nullptr;
   }
-  return typed_parse_and_release(Py_NewRef(args[0]), plan);
+  return parse_with_options(Py_NewRef(args[0]), o);
 }
 
 // ---------------------------------------------------------------------------
@@ -1339,6 +1408,10 @@ struct Fields {
     Py_XDECREF(dflt);
   }
 };
+
+void free_fields(Fields *f) {
+  delete f;
+}
 
 // Appends the steps of the JSON Pointer `arg` to `path`.
 bool compile_pointer(PyObject *arg, std::vector<FieldStep> &path) {
@@ -4922,19 +4995,19 @@ PyObject *parse_and_release(PyObject *data) {
 }
 
 PyObject *load(PyObject *, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-  PyObject *plan = take_type("load", nargs, args, kwnames);
-  if (plan == nullptr) {
+  LoadOptions o;
+  if (!take_options("load", nargs, args, kwnames, o)) {
     return nullptr;
   }
-  return typed_parse_and_release(PyObject_CallMethod(args[0], "read", nullptr), plan);
+  return parse_with_options(PyObject_CallMethod(args[0], "read", nullptr), o);
 }
 
 PyObject *load_file(PyObject *, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-  PyObject *plan = take_type("load_file", nargs, args, kwnames);
-  if (plan == nullptr) {
+  LoadOptions o;
+  if (!take_options("load_file", nargs, args, kwnames, o)) {
     return nullptr;
   }
-  return typed_parse_and_release(read_file(args[0]), plan);
+  return parse_with_options(read_file(args[0]), o);
 }
 
 PyObject *parse_file(PyObject *, PyObject *path) {
@@ -8779,10 +8852,12 @@ PyMethodDef methods[] = {
     {"_parse_only", parse_only, METH_O, "Parse without building objects."},
     {"loads", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(loads)),
      METH_FASTCALL | METH_KEYWORDS,
-     "loads(data, /, *, type=None)\n--\n\n"
+     "loads(data, /, *, type=None, fields=None, default=None)\n--\n\n"
      "Deserialize JSON to Python objects. With type (a dataclass, TypedDict, NamedTuple, "
      "enum, container, union, literal or scalar type), the document as an instance of the "
-     "type, checked: ValidationError otherwise."},
+     "type, checked: ValidationError otherwise. With fields (a JSON Pointer, or a list or "
+     "tuple of them), the value at the pointer, or a tuple of the values at the pointers "
+     "(default where a pointer leads nowhere), as in loads_many."},
     {"minify", minify, METH_O,
      "minify(data, /)\n--\n\n"
      "Remove insignificant whitespace from JSON and return bytes. "
@@ -8798,11 +8873,13 @@ PyMethodDef methods[] = {
      "Serialize obj as JSON to fp (a file with a write method), like json.dump."},
     {"load", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(load)),
      METH_FASTCALL | METH_KEYWORDS,
-     "load(fp, /, *, type=None)\n--\n\n"
-     "Deserialize JSON from fp (a file with a read method), like json.load; type as in loads."},
+     "load(fp, /, *, type=None, fields=None, default=None)\n--\n\n"
+     "Deserialize JSON from fp (a file with a read method), like json.load; type, fields "
+     "and default as in loads."},
     {"load_file", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(load_file)),
      METH_FASTCALL | METH_KEYWORDS,
-     "load_file(path, /, *, type=None)\n--\n\nDeserialize the JSON file at path, like loads."},
+     "load_file(path, /, *, type=None, fields=None, default=None)\n--\n\n"
+     "Deserialize the JSON file at path, like loads."},
     {"parse_file", parse_file, METH_O,
      "parse_file(path, /)\n--\n\nParse the JSON file at path lazily, like parse."},
     {"loads_many", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(loads_many)),
@@ -9095,15 +9172,28 @@ uses another Content-Encoding, or if the body exceeds max_size bytes."""
             raise ValueError(f"the response exceeds max_size ({max_size} bytes)")
         return data
 
-def load_url(url, *, headers=None, timeout=None, max_size=None, threads=None):
-    """load_url(url, *, headers=None, timeout=None, max_size=None, threads=None)
+_UNSET = object()
+
+def load_url(url, *, headers=None, timeout=None, max_size=None, threads=None,
+             type=None, fields=None, default=_UNSET):
+    """load_url(url, *, headers=None, timeout=None, max_size=None, threads=None, type=None, fields=None, default=None)
 
 Download url with fetch(), decompress the body if it is gzip or zstd (zstd
-frames on up to threads threads) and parse it like loads(). max_size bounds
-both the bytes downloaded and the decompressed bytes."""
+frames on up to threads threads) and parse it like loads(), with type,
+fields and default as in loads(). max_size bounds both the bytes
+downloaded and the decompressed bytes."""
+    options = {}
+    if type is not None:
+        options["type"] = type
+    if fields is not None:
+        options["fields"] = fields
+    if default is not _UNSET:
+        options["default"] = default
+    if fields is not None or default is not _UNSET:
+        loads(b"null", **options)  # a bad option is an error before the download
     data = fetch(url, headers=headers, timeout=timeout, max_size=max_size)
     data = _decompressed(data, -1 if max_size is None else max_size, threads or 1)
-    return loads(data)
+    return loads(data, **options)
 
 # --- Sources: binary files, responses and paths --------------------------------
 # loads_many, map_many and count_many call _many_source for anything but a
