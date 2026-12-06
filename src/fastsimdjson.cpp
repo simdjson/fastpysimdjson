@@ -7388,6 +7388,193 @@ PyObject *release(PyObject *, PyObject *) {
   Py_RETURN_NONE;
 }
 
+// --- Compressed output ---------------------------------------------------------
+
+// The codec and level of compress=, level= (format=, level= for compress):
+// false with an exception.
+bool compress_options(PyObject *codec, PyObject *level, bool *zstd, int *lvl) {
+  const char *name = PyUnicode_Check(codec) ? PyUnicode_AsUTF8(codec) : nullptr;
+  if (name == nullptr || (strcmp(name, "zstd") != 0 && strcmp(name, "gzip") != 0)) {
+    if (!PyErr_Occurred()) {
+      PyErr_Format(PyExc_ValueError, "the compression must be 'zstd' or 'gzip', not %R", codec);
+    }
+    return false;
+  }
+  *zstd = name[0] == 'z';
+  int lo = *zstd ? ZSTD_minCLevel() : 0, hi = *zstd ? ZSTD_maxCLevel() : 12;
+  if (level == nullptr || level == Py_None) {
+    *lvl = *zstd ? 3 : 6;
+    return true;
+  }
+  if (!PyLong_Check(level) || PyBool_Check(level)) {
+    PyErr_Format(PyExc_TypeError, "level must be an int, not %.200s", Py_TYPE(level)->tp_name);
+    return false;
+  }
+  int overflow;
+  long l = PyLong_AsLongAndOverflow(level, &overflow);
+  if (l == -1 && PyErr_Occurred()) {
+    return false;
+  }
+  if (overflow != 0 || l < lo || l > hi) {
+    PyErr_Format(PyExc_ValueError, "the %s level must be from %d to %d", name, lo, hi);
+    return false;
+  }
+  *lvl = int(l);
+  return true;
+}
+
+// The input size of a frame (a gzip member) of compressed output.
+constexpr size_t kFrameSize = 256 << 10;
+
+bool frame_size_option(PyObject *v, size_t *out) {
+  *out = kFrameSize;
+  if (v == nullptr || v == Py_None) {
+    return true;
+  }
+  Py_ssize_t n = PyNumber_AsSsize_t(v, PyExc_OverflowError);
+  if (n == -1 && PyErr_Occurred()) {
+    return false;
+  }
+  if (n < 1) {
+    PyErr_SetString(PyExc_ValueError, "frame_size must be at least 1");
+    return false;
+  }
+  *out = size_t(n);
+  return true;
+}
+
+// compress(data, /, format="zstd", *, level=None, threads=None,
+// frame_size=262144): data (bytes-like, or str as UTF-8) in zstd frames or
+// gzip members of about frame_size bytes of whole lines, compressed on
+// several threads with threads=.
+PyObject *compress(PyObject *, PyObject *args, PyObject *kwargs) {
+  Py_ssize_t threads;
+  bool given;
+  PyObject *rest = take_threads(kwargs, &threads, &given);
+  if (rest == nullptr && PyErr_Occurred()) {
+    return nullptr;
+  }
+  static const char *kwlist[] = {"", "format", "level", "frame_size", nullptr};
+  PyObject *data, *format = nullptr, *level = Py_None, *fs = Py_None;
+  int ok = PyArg_ParseTupleAndKeywords(args, rest, "O|O$OO:compress", const_cast<char **>(kwlist),
+                                       &data, &format, &level, &fs);
+  Py_XDECREF(rest);
+  if (!ok) {
+    return nullptr;
+  }
+  bool zstd;
+  int lvl;
+  size_t frame;
+  PyObject *zname = nullptr;
+  if (format == nullptr) {
+    format = zname = PyUnicode_FromString("zstd");
+    if (format == nullptr) {
+      return nullptr;
+    }
+  }
+  ok = compress_options(format, level, &zstd, &lvl) && frame_size_option(fs, &frame);
+  Py_XDECREF(zname);
+  if (!ok) {
+    return nullptr;
+  }
+  size_t nthreads = given ? size_t(threads) : 1;
+  if (PyUnicode_Check(data)) {
+    Py_ssize_t n;
+    const char *p = PyUnicode_AsUTF8AndSize(data, &n);
+    if (p == nullptr) {
+      return nullptr;
+    }
+    return compress_buffer(p, size_t(n), zstd, lvl, frame, nthreads);
+  }
+  Py_buffer view;
+  if (PyObject_GetBuffer(data, &view, PyBUF_SIMPLE) < 0) {
+    return nullptr;
+  }
+  if (!view.readonly) {
+    // compress_buffer releases the GIL: another thread could change a
+    // bytearray (or a writable memoryview) meanwhile. Compress a copy.
+    PyObject *copy = PyBytes_FromStringAndSize(static_cast<const char *>(view.buf), view.len);
+    PyBuffer_Release(&view);
+    if (copy == nullptr) {
+      return nullptr;
+    }
+    PyObject *r = compress_buffer(PyBytes_AS_STRING(copy), size_t(PyBytes_GET_SIZE(copy)), zstd,
+                                  lvl, frame, nthreads);
+    Py_DECREF(copy);
+    return r;
+  }
+  PyObject *r = compress_buffer(static_cast<const char *>(view.buf), size_t(view.len), zstd, lvl,
+                                frame, nthreads);
+  PyBuffer_Release(&view);
+  return r;
+}
+
+// f(args, kwargs), its bytes then compressed if kwargs has compress= (with
+// level= and frame_size=), on the threads of threads=.
+PyObject *with_compress(PyObject *(*f)(PyObject *, PyObject *, PyObject *), PyObject *self,
+                        PyObject *args, PyObject *kwargs) {
+  PyObject *codec = kwargs != nullptr ? PyDict_GetItemString(kwargs, "compress") : nullptr;
+  PyObject *level = kwargs != nullptr ? PyDict_GetItemString(kwargs, "level") : nullptr;
+  PyObject *fs = kwargs != nullptr ? PyDict_GetItemString(kwargs, "frame_size") : nullptr;
+  if (codec == nullptr && level == nullptr && fs == nullptr) {
+    return f(self, args, kwargs);
+  }
+  bool zstd = false;
+  int lvl = 0;
+  size_t frame;
+  bool on = codec != nullptr && codec != Py_None;
+  if (on) {
+    if (!compress_options(codec, level, &zstd, &lvl)) {
+      return nullptr;
+    }
+  } else if ((level != nullptr && level != Py_None) || (fs != nullptr && fs != Py_None)) {
+    PyErr_SetString(PyExc_TypeError, "level and frame_size require compress");
+    return nullptr;
+  }
+  if (!frame_size_option(fs, &frame)) {
+    return nullptr;
+  }
+  PyObject *rest = PyDict_Copy(kwargs);
+  if (rest == nullptr) {
+    return nullptr;
+  }
+  for (const char *k : {"compress", "level", "frame_size"}) {
+    if (PyDict_GetItemString(rest, k) != nullptr && PyDict_DelItemString(rest, k) < 0) {
+      Py_DECREF(rest);
+      return nullptr;
+    }
+  }
+  size_t threads = 1;
+  PyObject *t = PyDict_GetItemString(rest, "threads"); // borrowed
+  if (t != nullptr) {
+    Py_ssize_t n = t == Py_None ? 0 : PyNumber_AsSsize_t(t, PyExc_OverflowError);
+    if (n == -1 && PyErr_Occurred()) {
+      Py_DECREF(rest);
+      return nullptr;
+    }
+    // threads=0 or None: one per processor, as in take_threads (which the
+    // function called checks too).
+    threads = n <= 0 ? std::max(1u, std::thread::hardware_concurrency()) : size_t(n);
+  }
+  PyObject *r = f(self, args, rest);
+  Py_DECREF(rest);
+  if (r == nullptr || !on) {
+    return r;
+  }
+  PyObject *c = compress_buffer(PyBytes_AS_STRING(r), size_t(PyBytes_GET_SIZE(r)), zstd, lvl,
+                                frame, threads);
+  Py_DECREF(r);
+  return c;
+}
+
+PyObject *dumpb_many_entry(PyObject *self, PyObject *args, PyObject *kwargs) {
+  return with_compress(dumpb_many, self, args, kwargs);
+}
+
+PyObject *dumpb_arrow_entry(PyObject *self, PyObject *args, PyObject *kwargs) {
+  return with_compress(dumpb_arrow, self, args, kwargs);
+}
+
 PyMethodDef methods[] = {
     {"_parse_only", parse_only, METH_O, "Parse without building objects."},
     {"loads", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(loads)),
@@ -7429,11 +7616,22 @@ PyMethodDef methods[] = {
 #ifdef Py_GIL_DISABLED
     {"_stop_pool", stop_pool, METH_NOARGS, "Stop the worker threads (at exit)."},
 #endif
-    {"dumpb_many", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(dumpb_many)),
+    {"dumpb_many",
+     reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(dumpb_many_entry)),
      METH_VARARGS | METH_KEYWORDS,
-     "dumpb_many(records, /, default=None, option=None, *, threads=None)\n--\n\n"
+     "dumpb_many(records, /, default=None, option=None, *, threads=None, compress=None, "
+     "level=None, frame_size=None)\n--\n\n"
      "The records as NDJSON bytes: each as dumpb writes it, then a newline.\n"
-     "With threads (free-threaded Python), the records are encoded on several threads."},
+     "With threads (free-threaded Python), the records are encoded on several threads. "
+     "With compress ('zstd' or 'gzip'), the output is compressed as compress() does."},
+    {"compress", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(compress)),
+     METH_VARARGS | METH_KEYWORDS,
+     "compress(data, /, format='zstd', *, level=None, threads=None, frame_size=None)"
+     "\n--\n\n"
+     "data (bytes-like, or str as UTF-8) compressed as zstd frames or gzip members of about "
+     "frame_size bytes each (256 KiB by default), cut after a line feed: on several threads "
+     "with threads=, and read back on several threads by decompress and the streams. "
+     "level: zstd from -131072 to 22 (default 3), gzip from 0 to 12 (default 6)."},
     {"loads_arrow", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(loads_arrow)),
      METH_VARARGS | METH_KEYWORDS,
      "loads_arrow(data, /, schema=None, *, block_size=1048576, error_on_unknown_fields=False, "
@@ -7445,10 +7643,13 @@ PyMethodDef methods[] = {
      "load_arrow_file(path, /, schema=None, *, block_size=1048576, "
      "error_on_unknown_fields=False, validate_skipped=True, threads=None)\n--\n\n"
      "Read the NDJSON file at path into Arrow record batches, like loads_arrow."},
-    {"dumpb_arrow", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(dumpb_arrow)),
+    {"dumpb_arrow",
+     reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(dumpb_arrow_entry)),
      METH_VARARGS | METH_KEYWORDS,
-     "dumpb_arrow(data, /, *, write_nulls=True, threads=None)\n--\n\n"
-     "Arrow data (a pyarrow.Table, a polars.DataFrame...) as NDJSON bytes: one object per row."},
+     "dumpb_arrow(data, /, *, write_nulls=True, threads=None, compress=None, level=None, "
+     "frame_size=None)\n--\n\n"
+     "Arrow data (a pyarrow.Table, a polars.DataFrame...) as NDJSON bytes: one object per row; "
+     "with compress ('zstd' or 'gzip'), those bytes compressed."},
     {"json_to_msgpack",
      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(json_to_msgpack)),
      METH_VARARGS | METH_KEYWORDS,

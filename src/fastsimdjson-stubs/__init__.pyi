@@ -14,6 +14,7 @@ _R = TypeVar("_R")
 _Input = str | bytes | bytearray | memoryview
 _Format = Literal["whitespace", "lines", "json_seq", "comma", "array"]
 _Fields = str | Sequence[str]
+_Compression = Literal["zstd", "gzip"]
 
 class _ArrowSchemaExportable(Protocol):
     def __arrow_c_schema__(self) -> object: ...
@@ -143,6 +144,9 @@ def dumpb_many(
     option: int | None = None,
     *,
     threads: int | None = None,
+    compress: _Compression | None = None,
+    level: int | None = None,
+    frame_size: int | None = None,
 ) -> bytes: ...
 def minify(data: _Input, /) -> bytes: ...
 def _parse_only(data: bytes, /) -> int: ...  # benchmarks: parse, build nothing; the error code
@@ -151,6 +155,15 @@ def _parse_only(data: bytes, /) -> int: ...  # benchmarks: parse, build nothing;
 # memoryview also reads gzip or zstd data, recognized by its first bytes.
 def decompress(
     data: ReadableBuffer, /, *, max_size: int | None = None, threads: int | None = None
+) -> bytes: ...
+def compress(
+    data: ReadableBuffer | str,
+    /,
+    format: _Compression = "zstd",
+    *,
+    level: int | None = None,
+    threads: int | None = None,
+    frame_size: int | None = None,
 ) -> bytes: ...
 
 def _decompressed(data: ReadableBuffer, max_size: int, threads: int, /) -> Any: ...
@@ -267,7 +280,16 @@ def load_arrow_file(
     validate_skipped: bool = True,
     threads: int | None = None,
 ) -> ArrowStream: ...
-def dumpb_arrow(data: Any, /, *, write_nulls: bool = True, threads: int | None = None) -> bytes: ...
+def dumpb_arrow(
+    data: Any,
+    /,
+    *,
+    write_nulls: bool = True,
+    threads: int | None = None,
+    compress: _Compression | None = None,
+    level: int | None = None,
+    frame_size: int | None = None,
+) -> bytes: ...
 
 # MessagePack.
 def json_to_msgpack(
