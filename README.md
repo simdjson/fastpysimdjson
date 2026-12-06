@@ -544,8 +544,8 @@ it needs the memory. In windows, the speed is that of reading and
 copying them, and zstd frames are decompressed on up to 8 threads; gzip is
 decompressed on one thread, by `zlib`. When the compressed file fits in
 memory, reading it into `bytes` first is faster: `count_many` then reads
-its zstd frames in blocks on all the threads (22 GB/s, see
-[Filtering](#filtering-where-and-count_many)). The command is
+its zstd frames in blocks on all the threads (33 GB/s on 64 threads once
+the bytes are in memory, see [Filtering](#filtering-where-and-count_many)). The command is
 `THREADS=64 python3.14t bench_sources.py data.ndjson`.
 
 ### `loads_many` and `parse_many`: streams of documents
