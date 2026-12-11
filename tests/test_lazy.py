@@ -252,3 +252,122 @@ def test_threads():
     for th in threads:
         th.join()
     assert not errors
+
+
+def test_indexed_object_lookups():
+    # Large objects (>= 16 keys) lazily build an open-addressed hash index
+    # after repeated lookups while preserving first-key-wins semantics on
+    # duplicate keys.
+    n = 200
+    pairs = [f'"k{i}": {i}' for i in range(n)]
+    pairs.insert(150, '"k5": 999999')
+    pairs.append('"é\\n": "unicode"')
+    doc = ("{" + ", ".join(pairs) + "}").encode()
+    obj = fastsimdjson.parse(doc)
+    assert obj["k0"] == 0
+    assert obj["k1"] == 1
+    assert obj["k5"] == 5  # first occurrence wins even after index is built
+    for i in range(n):
+        assert obj[f"k{i}"] == i
+        assert f"k{i}" in obj
+        assert obj.get(f"k{i}") == i
+    assert obj["é\n"] == "unicode"
+    assert "missing" not in obj
+    assert obj.get("missing", -1) == -1
+    with pytest.raises(KeyError):
+        _ = obj["missing"]
+    # as_dict still matches Python json.loads (last duplicate wins).
+    assert obj.as_dict()["k5"] == 999999
+
+
+def test_indexed_array_and_slicing():
+    # Reverse/strided slices run in a single pass, and backward indexing on
+    # arrays (>= 32 elements) lazily builds a tape-offset index.
+    items = [i if i % 4 else {"v": i} for i in range(250)]
+    arr = fastsimdjson.parse(json.dumps(items).encode())
+    assert [to_py(x) for x in arr[::-1]] == items[::-1]
+    assert [to_py(x) for x in arr[::-3]] == items[::-3]
+    assert [to_py(x) for x in arr[200:20:-7]] == items[200:20:-7]
+    assert arr[10:10:-1] == []
+    assert arr[50:10:2] == []
+    assert [to_py(x) for x in arr[::5]] == items[::5]
+    # Trigger backward random lookups across the array.
+    for idx in (249, 100, 248, 0, 128, 64, 199, -1, -50, -250):
+        assert to_py(arr[idx]) == items[idx]
+    with pytest.raises(IndexError):
+        _ = arr[250]
+    with pytest.raises(IndexError):
+        _ = arr[-251]
+
+
+@pytest.mark.requires_threads
+def test_indexed_views_concurrent():
+    # Concurrent threads racing to build and read lazy Object/Array indices.
+    obj_data = json.dumps({f"key_{i}": i for i in range(128)}).encode()
+    arr_data = json.dumps(list(range(128))).encode()
+    obj = fastsimdjson.parse(obj_data)
+    arr = fastsimdjson.parse(arr_data)
+    errors = []
+
+    def work(tid):
+        try:
+            for r in range(50):
+                k = (tid * 17 + r) % 128
+                assert obj[f"key_{k}"] == k
+                assert arr[127 - k] == 127 - k
+        except Exception as e:  # pragma: no cover
+            errors.append(e)
+
+    threads = [threading.Thread(target=work, args=(t,)) for t in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors
+
+
+@pytest.mark.requires_threads
+def test_doc_index_cache_nested_and_at_pointer():
+    # Document-level lazy index cache speeds up repeated lookups even through
+    # fresh ProxyObjects (doc["events"][k]) and at_pointer("/events/k").
+    pairs = [f'"ev_{i:05d}": {i}' for i in range(120)]
+    pairs.insert(80, '"ev_00005": 999999')  # duplicate: first wins
+    pairs.append('"a/b~c": "esc"')
+    raw = (
+        '{"events": {' + ", ".join(pairs) + '}, '
+        '"items": ' + json.dumps(list(range(150))) + "}"
+    ).encode()
+    doc = fastsimdjson.parse(raw)
+    for i in range(120):
+        k = f"ev_{i:05d}"
+        assert doc["events"][k] == i
+        assert doc.at_pointer(f"/events/{k}") == i
+    assert doc.at_pointer("/events/a~1b~0c") == "esc"
+    with pytest.raises(KeyError):
+        doc.at_pointer("/events/missing")
+    for idx in (149, 100, 50, 0, 120, 33):
+        assert doc["items"][idx] == idx
+        assert doc.at_pointer(f"/items/{idx}") == idx
+    with pytest.raises(IndexError):
+        doc.at_pointer("/items/150")
+
+    errors = []
+
+    def work(tid):
+        try:
+            for r in range(60):
+                i = (tid * 13 + r) % 120
+                j = (tid * 19 + r) % 150
+                assert doc["events"][f"ev_{i:05d}"] == i
+                assert doc.at_pointer(f"/events/ev_{i:05d}") == i
+                assert doc["items"][j] == j
+                assert doc.at_pointer(f"/items/{j}") == j
+        except Exception as e:  # pragma: no cover
+            errors.append(e)
+
+    threads = [threading.Thread(target=work, args=(t,)) for t in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors

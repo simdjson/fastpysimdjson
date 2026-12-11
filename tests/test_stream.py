@@ -850,3 +850,49 @@ def test_map_many_fn_is_freed():
     del fn
     gc.collect()
     assert ref() is None
+
+
+def test_stream_fallback_many_records_and_wide_fields():
+    # Repeated fallback documents (1e400, \ud800, multi-line) in a UTF-8 stream
+    # must match json.loads exactly across whitespace, lines, json_seq, and fields=.
+    lines = []
+    expected = []
+    for i in range(200):
+        if i % 10 == 0:
+            lines.append(f'{{"id": {i}, "s": "café {i}", "v": 1e400}}'.encode())
+            expected.append({"id": i, "s": f"café {i}", "v": float("inf")})
+        elif i % 10 == 5:
+            lines.append(f'{{"id": {i}, "s": "é\\ud800", "v": {i}}}'.encode())
+            expected.append({"id": i, "s": "é\ud800", "v": i})
+        elif i == 73:
+            # Multi-line document needing fallback (spans newlines).
+            lines.append(b'{\n  "id": 73,\n  "s": "multi",\n  "v": 1e400\n}')
+            expected.append({"id": 73, "s": "multi", "v": float("inf")})
+        else:
+            lines.append(f'{{"id": {i}, "s": "ok {i}", "v": {i}}}'.encode())
+            expected.append({"id": i, "s": f"ok {i}", "v": i})
+    data = b"\n".join(lines) + b"\n"
+    assert list(fastsimdjson.loads_many(data)) == expected
+    assert list(fastsimdjson.loads_many(data, fields=["/id", "/v"])) == [
+        (d["id"], d["v"]) for d in expected
+    ]
+    # Exact JSONDecodeError position after earlier UTF-8 fallbacks.
+    bad = data + b'{"id": 999, "bad": tru}\n'
+    with pytest.raises(fastsimdjson.JSONDecodeError) as got:
+        list(fastsimdjson.loads_many(bad))
+    assert got.value.lineno == bad.decode().count("\n")
+
+    # Wide fields= extraction (>64 keys, long >64-byte key, array index map).
+    wide = {f"col_{j:03d}": j for j in range(120)}
+    long_key = "k" * 70
+    wide[long_key] = "long_val"
+    wide["arr"] = list(range(40))
+    wide_bytes = json.dumps(wide).encode()
+    ptrs = [f"/col_{j:03d}" for j in range(0, 120, 2)] + [f"/{long_key}"] + [
+        f"/arr/{j}" for j in (0, 5, 12, 25, 39)
+    ]
+    want = tuple(wide[f"col_{j:03d}"] for j in range(0, 120, 2)) + ("long_val", 0, 5, 12, 25, 39)
+    assert list(fastsimdjson.loads_many(wide_bytes + b"\n" + wide_bytes, fields=ptrs)) == [want, want]
+    assert list(
+        fastsimdjson.loads_many(wide_bytes + b"," + wide_bytes, format="comma", fields=ptrs)
+    ) == [want, want]

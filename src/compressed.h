@@ -52,6 +52,113 @@ inline codec detect(const char *data, size_t n) {
   return codec::none;
 }
 
+// Thread-local reusable decompressor contexts and scratch buffer. Pure C/C++
+// resources (no Python objects), so safe to free in thread-local destruction
+// and in fastsimdjson.release().
+struct ThreadCache {
+  libdeflate_decompressor *deflate = nullptr;
+  ZSTD_DCtx *zstd = nullptr;
+  char *scratch = nullptr;
+  size_t scratch_cap = 0; // total allocated bytes (including any padding)
+  static constexpr size_t SCRATCH_MAX = size_t(4) << 20;
+
+  libdeflate_decompressor *get_deflate() {
+    if (deflate == nullptr) {
+      deflate = libdeflate_alloc_decompressor();
+    }
+    return deflate;
+  }
+  ZSTD_DCtx *get_zstd() {
+    if (zstd == nullptr) {
+      zstd = ZSTD_createDCtx();
+    }
+    return zstd;
+  }
+  void release() {
+    if (deflate != nullptr) {
+      libdeflate_free_decompressor(deflate);
+      deflate = nullptr;
+    }
+    if (zstd != nullptr) {
+      ZSTD_freeDCtx(zstd);
+      zstd = nullptr;
+    }
+    free(scratch);
+    scratch = nullptr;
+    scratch_cap = 0;
+  }
+  ~ThreadCache() { release(); }
+};
+inline thread_local ThreadCache g_cache;
+
+// A malloc'd scratch buffer filled without ever re-acquiring the GIL, with
+// `padding` extra bytes at the end (for simdjson). Takes and returns the
+// thread's cached scratch buffer so nested calls stay isolated.
+struct RawOutput {
+  char *buf = nullptr;
+  size_t capacity = 0; // usable bytes (excluding padding)
+  size_t size = 0;
+  size_t max_size = SIZE_MAX;
+  size_t padding = 0;
+  const char *error = nullptr;
+
+  explicit RawOutput(size_t pad = 0) : padding(pad) {
+    if (g_cache.scratch != nullptr && g_cache.scratch_cap > padding) {
+      buf = g_cache.scratch;
+      capacity = g_cache.scratch_cap - padding;
+      g_cache.scratch = nullptr;
+      g_cache.scratch_cap = 0;
+    }
+  }
+  RawOutput(const RawOutput &) = delete;
+  RawOutput &operator=(const RawOutput &) = delete;
+  ~RawOutput() {
+    if (buf != nullptr) {
+      size_t total = capacity + padding;
+      if (total <= ThreadCache::SCRATCH_MAX && total > g_cache.scratch_cap) {
+        free(g_cache.scratch);
+        g_cache.scratch = buf;
+        g_cache.scratch_cap = total;
+      } else {
+        free(buf);
+      }
+    }
+  }
+  char *data() { return buf; }
+
+  bool reserve(size_t want) {
+    if (buf != nullptr && want <= capacity) {
+      return true;
+    }
+    if (want > max_size) {
+      error = "too_large";
+      return false;
+    }
+    if (want > SIZE_MAX - padding) {
+      error = "memory";
+      return false;
+    }
+    size_t alloc = std::max<size_t>(want + padding, 1);
+    char *p = static_cast<char *>(realloc(buf, alloc));
+    if (p == nullptr) {
+      error = "memory";
+      return false;
+    }
+    buf = p;
+    capacity = alloc - padding;
+    return true;
+  }
+
+  bool grow(size_t want) {
+    size_t doubled = capacity > SIZE_MAX / 2 ? SIZE_MAX : capacity * 2;
+    size_t target = std::max(want, doubled);
+    if (target > max_size) {
+      target = std::max(want, max_size);
+    }
+    return reserve(target);
+  }
+};
+
 // A bytes object being filled without the GIL. It is allocated, and grown,
 // with the GIL, which it takes back for that (the caller detached with
 // PyEval_SaveThread and gives its thread state).
@@ -113,8 +220,8 @@ struct Output {
 
 // gzip: every member, one after the other (as `gzip -d`, which accepts
 // concatenated files and the output of pigz). Without the GIL.
-inline void gunzip(const char *in, size_t n, Output &out) {
-  libdeflate_decompressor *d = libdeflate_alloc_decompressor();
+template <class Out> inline void gunzip(const char *in, size_t n, Out &out) {
+  libdeflate_decompressor *d = g_cache.get_deflate();
   if (d == nullptr) {
     out.error = "memory";
     return;
@@ -122,15 +229,18 @@ inline void gunzip(const char *in, size_t n, Output &out) {
   // The last member records the size of its output modulo 2^32: the size of
   // the whole output for a file of one member under 4 GiB.
   size_t guess = n >= 18 ? read_le32(reinterpret_cast<const unsigned char *>(in) + n - 4) : 0;
-  if (!out.reserve(std::max<size_t>(std::min(guess, out.max_size), 64))) {
-    libdeflate_free_decompressor(d);
+  size_t init = std::min(std::max<size_t>(guess, 64), out.max_size);
+  if (init > 0 && !out.reserve(init)) {
     return;
   }
   size_t pos = 0;
+  char dummy = 0;
   while (pos < n) {
     size_t used_in = 0, used_out = 0;
+    size_t avail = out.capacity - out.size;
+    char *dst = avail > 0 ? out.data() + out.size : &dummy;
     libdeflate_result r = libdeflate_gzip_decompress_ex(
-        d, in + pos, n - pos, out.data() + out.size, out.capacity - out.size, &used_in, &used_out);
+        d, in + pos, n - pos, dst, avail, &used_in, &used_out);
     if (r == LIBDEFLATE_SUCCESS) {
       pos += used_in;
       out.size += used_out;
@@ -153,7 +263,6 @@ inline void gunzip(const char *in, size_t n, Output &out) {
     out.error = "invalid gzip data";
     break;
   }
-  libdeflate_free_decompressor(d);
 }
 
 struct Frame {
@@ -323,7 +432,42 @@ inline const char *scan_zstd(const char *in, size_t n, std::vector<Frame> &frame
 
 // zstd: every frame, skippable frames ignored (as `zstd -d`). Without the
 // GIL.
-inline void unzstd(const char *in, size_t n, Output &out, size_t threads) {
+template <class Out> inline void unzstd(const char *in, size_t n, Out &out, size_t threads) {
+  // Fast path: a single frame with known decompressed size (the usual case).
+  // Reuses this thread's ZSTD_DCtx and avoids Frame vector / thread setup.
+  if (n >= 4) {
+    size_t first_c = ZSTD_findFrameCompressedSize(in, n);
+    if (!ZSTD_isError(first_c) && first_c == n) {
+      uint32_t magic = read_le32(reinterpret_cast<const unsigned char *>(in));
+      if ((magic & ZSTD_MAGIC_SKIPPABLE_MASK) == ZSTD_MAGIC_SKIPPABLE_START) {
+        out.size = 0;
+        return;
+      }
+      unsigned long long s = ZSTD_getFrameContentSize(in, n);
+      if (s != ZSTD_CONTENTSIZE_ERROR && s != ZSTD_CONTENTSIZE_UNKNOWN) {
+        if (s > out.max_size) {
+          out.error = "too_large";
+          return;
+        }
+        size_t dsize = size_t(s);
+        if (dsize > 0 && !out.reserve(dsize)) {
+          return;
+        }
+        ZSTD_DCtx *ctx = g_cache.get_zstd();
+        if (ctx == nullptr) {
+          out.error = "memory";
+          return;
+        }
+        size_t r = ZSTD_decompressDCtx(ctx, dsize ? out.data() : nullptr, dsize, in, n);
+        if (ZSTD_isError(r) || r != dsize) {
+          out.error = "invalid zstd data";
+          return;
+        }
+        out.size = dsize;
+        return;
+      }
+    }
+  }
   std::vector<Frame> frames;
   size_t unknown; // frames without their size
   size_t total;   // the decompressed size of the frames with their size
@@ -338,11 +482,12 @@ inline void unzstd(const char *in, size_t n, Output &out, size_t threads) {
   if (unknown != 0 && (threads <= 1 || frames.size() == 1)) {
     // One thread, or a single frame (written as a stream): decompress the
     // whole input as a stream, straight into the output.
-    ZSTD_DCtx *ctx = ZSTD_createDCtx();
+    ZSTD_DCtx *ctx = g_cache.get_zstd();
     if (ctx == nullptr) {
       out.error = "memory";
       return;
     }
+    ZSTD_DCtx_reset(ctx, ZSTD_reset_session_only);
     size_t start = n > SIZE_MAX / 8 ? SIZE_MAX : std::max<size_t>(n * 8, 1 << 16);
     if (out.reserve(std::max(total, std::min(start, out.max_size)))) {
       ZSTD_inBuffer input{in, n, 0};
@@ -371,7 +516,6 @@ inline void unzstd(const char *in, size_t n, Output &out, size_t threads) {
         }
       }
     }
-    ZSTD_freeDCtx(ctx);
     return;
   }
   if (unknown != 0) {
@@ -584,6 +728,39 @@ struct BlockSource {
 };
 
 } // namespace compressed
+
+// Decompresses in[0, n) into a RawOutput scratch buffer (never allocates a
+// PyBytesObject or re-acquires the GIL during decompression). Returns false
+// with a Python exception set on error.
+inline bool decompress_to_raw(const char *in, size_t n, compressed::codec c, size_t threads,
+                              size_t max_size, compressed::RawOutput &out) {
+  out.max_size = max_size;
+  Py_BEGIN_ALLOW_THREADS
+  if (c == compressed::codec::gzip) {
+    compressed::gunzip(in, n, out);
+  } else {
+    compressed::unzstd(in, n, out, threads);
+  }
+  Py_END_ALLOW_THREADS
+  if (out.error != nullptr) {
+    if (strcmp(out.error, "memory") == 0) {
+      PyErr_NoMemory();
+      return false;
+    }
+    if (strcmp(out.error, "too_large") == 0) {
+      PyErr_Format(PyExc_ValueError, "decompressed data larger than max_size (%zu bytes)",
+                   max_size);
+      return false;
+    }
+    PyErr_SetString(PyExc_ValueError, out.error);
+    return false;
+  }
+  if (out.buf == nullptr && !out.reserve(0)) {
+    PyErr_NoMemory();
+    return false;
+  }
+  return true;
+}
 
 // The decompressed bytes of the n bytes at in (gzip or zstd, as detected),
 // as a new bytes object, or nullptr with ValueError (MemoryError). Releases

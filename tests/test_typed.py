@@ -636,3 +636,138 @@ def test_type_cache_is_bounded():
     import gc
     gc.collect()
     assert ref() is None
+
+
+def test_typed_wide_and_slotted_dataclasses():
+    # Wide dataclass (>16 fields, hash table lookup + unknown key rejection +
+    # duplicate key last-wins semantics).
+    fields = [(f"f{i}", int, dataclasses.field(default=i)) for i in range(24)]
+    Wide = dataclasses.make_dataclass("Wide", fields)
+    payload = {f"f{i}": i * 10 for i in range(20)}
+    for i in range(15):
+        payload[f"unknown_{i}"] = [1, 2, {"nested": "ignored"}]
+    raw = json.dumps(payload).encode()
+    # Add a duplicate key at the end: last occurrence must win.
+    raw = raw[:-1] + b', "f0": 999}'
+    got = loads(raw, type=Wide)
+    assert got.f0 == 999
+    assert got.f1 == 10 and got.f19 == 190
+    assert got.f20 == 20 and got.f23 == 23
+
+    # Slotted dataclasses (direct slot_offset write path): regular, frozen,
+    # defaults, default_factory, and __post_init__.
+    @dataclasses.dataclass(slots=True)
+    class Slotted:
+        a: int
+        b: str
+        c: float = 1.5
+        tags: List[str] = dataclasses.field(default_factory=list)
+        total: int = dataclasses.field(init=False)
+
+        def __post_init__(self):
+            self.total = self.a + len(self.tags)
+
+    s = loads(b'{"a": 7, "b": "ok", "tags": ["x", "y"]}', type=Slotted)
+    assert s == Slotted(7, "ok", 1.5, ["x", "y"])
+    assert s.total == 9
+    s2 = loads(b'{"a": 3, "b": "z", "extra": 123}', type=Slotted)
+    assert s2 == Slotted(3, "z", 1.5, [])
+    assert s2.total == 3
+
+    @dataclasses.dataclass(slots=True, frozen=True)
+    class FrozenSlot:
+        x: int
+        y: str = "def"
+
+    assert loads(b'{"x": 42}', type=FrozenSlot) == FrozenSlot(42, "def")
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b'{"y": "only"}', type=FrozenSlot)
+
+
+def test_typed_enum_literal_and_specialized_containers():
+    class Color(enum.Enum):
+        RED = "red"
+        BLUE = "blue"
+
+    class Code(enum.IntEnum):
+        OK = 200
+        MISSING = 404
+
+    class FallbackEnum(enum.Enum):
+        A = "a"
+
+        @classmethod
+        def _missing_(cls, value):
+            if value == "alias":
+                return cls.A
+            return None
+
+    assert loads(b'["red", "blue"]', type=List[Color]) == [Color.RED, Color.BLUE]
+    assert loads(b'[200, 404]', type=List[Code]) == [Code.OK, Code.MISSING]
+    assert loads(b'"alias"', type=FallbackEnum) is FallbackEnum.A
+    with pytest.raises(ValueError):
+        loads(b'"green"', type=Color)
+    with pytest.raises(ValueError):
+        loads(b"true", type=Code)  # bool is not int
+
+    Lit = Literal["yes", "no", 1, 0, True, None]
+    assert loads(b'["yes", 1, 0, true, null]', type=List[Lit]) == ["yes", 1, 0, True, None]
+    with pytest.raises(ValueError):
+        loads(b"false", type=Lit)
+    with pytest.raises(ValueError):
+        loads(b"2", type=Lit)
+
+    # Specialized tight loops for List[int/float/str/bool] and Dict[str, str/int].
+    big = 10**30
+    assert loads(f"[0, -1, {2**63 - 1}, {2**64 - 1}, {big}, {-big}]".encode(), type=List[int]) == [
+        0, -1, 2**63 - 1, 2**64 - 1, big, -big
+    ]
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b"[1, true]", type=List[int])
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b'[1, "2"]', type=List[int])
+
+    assert loads(b"[1, 2.5, -0.0, 1e10]", type=List[float]) == [1.0, 2.5, -0.0, 1e10]
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b"[1.0, false]", type=List[float])
+
+    assert loads(b'["a", "", "\\u00e9"]', type=List[str]) == ["a", "", "\u00e9"]
+    assert loads(b"[true, false, true]", type=List[bool]) == [True, False, True]
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b"[true, 1]", type=List[bool])
+
+    assert loads(b'{"a": "1", "b": "2", "a": "3"}', type=Dict[str, str]) == {"a": "3", "b": "2"}
+    assert loads(f'{{"a": 1, "b": {big}, "a": -5}}'.encode(), type=Dict[str, int]) == {
+        "a": -5, "b": big
+    }
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b'{"a": true}', type=Dict[str, int])
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b'{"a": 1}', type=Dict[str, str])
+
+
+def test_typed_large_enum_and_literal_hash():
+    # Exercises open-addressed hash tables for Enum and Literal (>= 6 entries),
+    # including common-prefix 8-byte keys ("code_000"..) and >64-byte keys.
+    long_val = "v" * 72
+    members = {f"M{i:03d}": f"code_{i:03d}" for i in range(256)}
+    members["LONG"] = long_val
+    BigStrEnum = enum.Enum("BigStrEnum", members)
+    BigIntEnum = enum.IntEnum("BigIntEnum", {f"N{i:03d}": 1000 + i for i in range(256)})
+    BigLit = Literal[tuple(list(members.values()))]
+
+    raw_s = json.dumps([f"code_{i:03d}" for i in range(256)] + [long_val]).encode()
+    assert loads(raw_s, type=List[BigStrEnum]) == [BigStrEnum[f"M{i:03d}"] for i in range(256)] + [
+        BigStrEnum.LONG
+    ]
+    assert loads(raw_s, type=List[BigLit]) == [f"code_{i:03d}" for i in range(256)] + [long_val]
+
+    raw_i = json.dumps([1000 + i for i in range(256)]).encode()
+    assert loads(raw_i, type=List[BigIntEnum]) == [BigIntEnum[f"N{i:03d}"] for i in range(256)]
+
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b'"code_999"', type=BigStrEnum)
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b'"code_999"', type=BigLit)
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b"9999", type=BigIntEnum)

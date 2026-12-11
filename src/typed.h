@@ -272,7 +272,12 @@ def describe(root):
                     else:
                         kind, default = 0, None
                     child = visit(hints[f.name]) if f.init else -1
-                    fields.append((f.name, child, kind, default))
+                    descr = None
+                    for base in t.__mro__:
+                        if f.name in base.__dict__:
+                            descr = base.__dict__[f.name]
+                            break
+                    fields.append((f.name, child, kind, default, descr))
                 return ("dataclass", m, t, tuple(fields), hasattr(t, "__post_init__"))
             if is_typeddict(t):
                 hints = typing.get_type_hints(t)
@@ -304,9 +309,27 @@ struct TField {
   const char *key = nullptr;
   size_t key_len = SIZE_MAX; // SIZE_MAX: not read from JSON (init=False)
   Py_hash_t hash = 0;
+  Py_ssize_t slot_offset = -1; // >= 0 for __slots__ T_OBJECT_EX member_descriptor
   int32_t node = -1;
   uint8_t dflt_kind = 0; // 0 required, 1 default, 2 default factory, 3 optional key
   PyObject *dflt = nullptr; // borrowed
+};
+
+struct TFieldSlot {
+  uint32_t hash = 0;
+  int32_t field = -1; // -1 means empty
+};
+
+struct TStrLut {
+  const char *s;
+  size_t len;
+  uint32_t hash;
+  PyObject *result; // borrowed from desc
+};
+
+struct TIntLut {
+  int64_t val;
+  PyObject *result; // borrowed from desc
 };
 
 struct TNode {
@@ -317,11 +340,26 @@ struct TNode {
   int32_t dispatch[7] = {-1, -1, -1, -1, -1, -1, -1};
   std::vector<int32_t> items;
   std::vector<TField> fields;
+  uint64_t field_len_mask = 0; // bit k set iff some JSON field has length k (< 64)
+  bool has_long_field = false; // some JSON field has length >= 64
+  std::vector<TFieldSlot> field_table;
+  size_t field_table_mask = 0;
+  std::vector<TStrLut> str_lut;
+  uint64_t str_lut_len_mask = 0;
+  bool str_lut_has_long = false;
+  std::vector<int32_t> str_lut_table; // -1 means empty, else index into str_lut
+  size_t str_lut_mask = 0;
+  std::vector<TIntLut> int_lut;
+  std::vector<int32_t> int_lut_table; // -1 means empty, else index into int_lut
+  size_t int_lut_mask = 0;
+  PyObject *bool_lut[2] = {nullptr, nullptr};
+  PyObject *none_lut = nullptr;
   PyObject *cls = nullptr;      // borrowed
   PyObject *values = nullptr;   // borrowed: literal values (not bools), enum value -> member
   PyObject *bools = nullptr;    // borrowed: literal values that are bools
   PyObject *defaults = nullptr; // borrowed: NamedTuple defaults
   bool post_init = false;
+  bool use_tp_alloc = false; // true when dataclass uses object.__new__
 };
 
 struct TypePlan {
@@ -390,9 +428,17 @@ bool typed_init() {
   return true;
 }
 
-bool compile_fields(TNode &n, PyObject *fields) {
+bool compile_fields(TNode &n, PyObject *fields, bool is_dataclass) {
   Py_ssize_t nf = PyTuple_GET_SIZE(fields);
   n.fields.resize(size_t(nf));
+  size_t json_fields = 0;
+#if PY_VERSION_HEX >= 0x030C0000
+  constexpr int kObjEx = Py_T_OBJECT_EX;
+  constexpr int kReadOnly = Py_READONLY;
+#else
+  constexpr int kObjEx = T_OBJECT_EX;
+  constexpr int kReadOnly = READONLY;
+#endif
   for (Py_ssize_t f = 0; f < nf; f++) {
     PyObject *t = PyTuple_GET_ITEM(fields, f);
     TField &tf = n.fields[size_t(f)];
@@ -404,6 +450,15 @@ bool compile_fields(TNode &n, PyObject *fields) {
     if (tf.hash == -1) {
       return false;
     }
+    if (is_dataclass && PyTuple_GET_SIZE(t) >= 5) {
+      PyObject *descr = PyTuple_GET_ITEM(t, 4);
+      if (descr != Py_None && Py_IS_TYPE(descr, &PyMemberDescr_Type)) {
+        PyMemberDef *md = reinterpret_cast<PyMemberDescrObject *>(descr)->d_member;
+        if (md != nullptr && md->type == kObjEx && !(md->flags & kReadOnly)) {
+          tf.slot_offset = md->offset;
+        }
+      }
+    }
     if (tf.node >= 0) {
       Py_ssize_t len;
       tf.key = PyUnicode_AsUTF8AndSize(tf.name, &len);
@@ -411,9 +466,169 @@ bool compile_fields(TNode &n, PyObject *fields) {
         return false;
       }
       tf.key_len = size_t(len);
+      if (tf.key_len < 64) {
+        n.field_len_mask |= (uint64_t(1) << tf.key_len);
+      } else {
+        n.has_long_field = true;
+      }
+      json_fields++;
+    }
+  }
+  if (json_fields >= 4) {
+    size_t cap = 16;
+    while (cap < json_fields * 2) {
+      cap <<= 1;
+    }
+    n.field_table.assign(cap, TFieldSlot{});
+    n.field_table_mask = cap - 1;
+    for (size_t f = 0; f < size_t(nf); f++) {
+      const TField &tf = n.fields[f];
+      if (tf.node < 0) {
+        continue;
+      }
+      uint32_t h = hash_bytes32(tf.key, tf.key_len);
+      for (size_t pos = h & n.field_table_mask;; pos = (pos + 1) & n.field_table_mask) {
+        if (n.field_table[pos].field < 0) {
+          n.field_table[pos] = {h, int32_t(f)};
+          break;
+        }
+      }
     }
   }
   return true;
+}
+
+void compile_lut_entry(TNode &n, PyObject *key, PyObject *result, bool allow_bool) {
+  if (key == Py_None) {
+    n.none_lut = result;
+  } else if (PyBool_Check(key)) {
+    if (allow_bool) {
+      n.bool_lut[key == Py_True ? 1 : 0] = result;
+    }
+  } else if (PyUnicode_Check(key)) {
+    Py_ssize_t len;
+    const char *s = PyUnicode_AsUTF8AndSize(key, &len);
+    if (s != nullptr) {
+      n.str_lut.push_back({s, size_t(len), hash_bytes32(s, size_t(len)), result});
+    } else {
+      PyErr_Clear();
+    }
+  } else if (PyLong_Check(key)) {
+    int overflow = 0;
+    long long iv = PyLong_AsLongLongAndOverflow(key, &overflow);
+    if (overflow == 0 && !(iv == -1 && PyErr_Occurred())) {
+      n.int_lut.push_back({int64_t(iv), result});
+    } else {
+      PyErr_Clear();
+    }
+  }
+}
+
+inline uint32_t hash_i64(int64_t v) {
+  uint64_t x = uint64_t(v);
+  x ^= x >> 33;
+  x *= 0xFF51AFD7ED558CCDULL;
+  x ^= x >> 33;
+  return uint32_t(x);
+}
+
+void finalize_luts(TNode &n) {
+  size_t ns = n.str_lut.size();
+  for (size_t i = 0; i < ns; i++) {
+    size_t len = n.str_lut[i].len;
+    if (len < 64) {
+      n.str_lut_len_mask |= (uint64_t(1) << len);
+    } else {
+      n.str_lut_has_long = true;
+    }
+  }
+  if (ns >= 6) {
+    size_t cap = 16;
+    while (cap < ns * 2) {
+      cap <<= 1;
+    }
+    n.str_lut_table.assign(cap, -1);
+    n.str_lut_mask = cap - 1;
+    for (size_t i = 0; i < ns; i++) {
+      uint32_t h = n.str_lut[i].hash;
+      for (size_t pos = h & n.str_lut_mask;; pos = (pos + 1) & n.str_lut_mask) {
+        if (n.str_lut_table[pos] < 0) {
+          n.str_lut_table[pos] = int32_t(i);
+          break;
+        }
+      }
+    }
+  }
+  size_t ni = n.int_lut.size();
+  if (ni >= 6) {
+    size_t cap = 16;
+    while (cap < ni * 2) {
+      cap <<= 1;
+    }
+    n.int_lut_table.assign(cap, -1);
+    n.int_lut_mask = cap - 1;
+    for (size_t i = 0; i < ni; i++) {
+      uint32_t h = hash_i64(n.int_lut[i].val);
+      for (size_t pos = h & n.int_lut_mask;; pos = (pos + 1) & n.int_lut_mask) {
+        if (n.int_lut_table[pos] < 0) {
+          n.int_lut_table[pos] = int32_t(i);
+          break;
+        }
+      }
+    }
+  }
+}
+
+inline PyObject *lookup_str_lut(const TNode &n, const char *s, size_t len) {
+  if (!n.str_lut_has_long && (len >= 64 || !(n.str_lut_len_mask & (uint64_t(1) << len)))) {
+    return nullptr;
+  }
+  if (!n.str_lut_table.empty()) {
+    uint32_t h = hash_bytes32(s, len);
+    const int32_t *tab = n.str_lut_table.data();
+    const TStrLut *luts = n.str_lut.data();
+    size_t mask = n.str_lut_mask;
+    for (size_t pos = h & mask;; pos = (pos + 1) & mask) {
+      int32_t idx = tab[pos];
+      if (idx < 0) {
+        return nullptr;
+      }
+      const TStrLut &e = luts[size_t(idx)];
+      if (e.hash == h && e.len == len && memcmp(e.s, s, len) == 0) {
+        return e.result;
+      }
+    }
+  }
+  for (const TStrLut &e : n.str_lut) {
+    if (e.len == len && memcmp(e.s, s, len) == 0) {
+      return e.result;
+    }
+  }
+  return nullptr;
+}
+
+inline PyObject *lookup_int_lut(const TNode &n, int64_t iv) {
+  if (!n.int_lut_table.empty()) {
+    uint32_t h = hash_i64(iv);
+    const int32_t *tab = n.int_lut_table.data();
+    const TIntLut *luts = n.int_lut.data();
+    size_t mask = n.int_lut_mask;
+    for (size_t pos = h & mask;; pos = (pos + 1) & mask) {
+      int32_t idx = tab[pos];
+      if (idx < 0) {
+        return nullptr;
+      }
+      if (luts[size_t(idx)].val == iv) {
+        return luts[size_t(idx)].result;
+      }
+    }
+  }
+  for (const TIntLut &e : n.int_lut) {
+    if (e.val == iv) {
+      return e.result;
+    }
+  }
+  return nullptr;
 }
 
 TypePlan *compile_plan(PyObject *type) {
@@ -473,14 +688,39 @@ TypePlan *compile_plan(PyObject *type) {
       }
       break;
     }
-    case TKind::Literal:
+    case TKind::Literal: {
       n.values = PyTuple_GET_ITEM(t, 2);
       n.bools = PyTuple_GET_ITEM(t, 3);
+      PyObject *it = PyObject_GetIter(n.values);
+      if (it != nullptr) {
+        PyObject *item;
+        while ((item = PyIter_Next(it)) != nullptr) {
+          compile_lut_entry(n, item, item, false);
+          Py_DECREF(item);
+        }
+        Py_DECREF(it);
+      }
+      PyErr_Clear();
+      if (PySet_Contains(n.bools, Py_False) == 1) {
+        n.bool_lut[0] = Py_False;
+      }
+      if (PySet_Contains(n.bools, Py_True) == 1) {
+        n.bool_lut[1] = Py_True;
+      }
+      finalize_luts(n);
       break;
-    case TKind::Enum:
+    }
+    case TKind::Enum: {
       n.cls = PyTuple_GET_ITEM(t, 2);
       n.values = PyTuple_GET_ITEM(t, 3);
+      Py_ssize_t pos = 0;
+      PyObject *k, *v;
+      while (PyDict_Next(n.values, &pos, &k, &v)) {
+        compile_lut_entry(n, k, v, true);
+      }
+      finalize_luts(n);
       break;
+    }
     case TKind::Tuple: {
       PyObject *items = PyTuple_GET_ITEM(t, 2);
       for (Py_ssize_t k = 0; k < PyTuple_GET_SIZE(items); k++) {
@@ -488,17 +728,21 @@ TypePlan *compile_plan(PyObject *type) {
       }
       break;
     }
-    case TKind::Dataclass:
+    case TKind::Dataclass: {
       n.cls = PyTuple_GET_ITEM(t, 2);
       n.post_init = PyObject_IsTrue(PyTuple_GET_ITEM(t, 4)) == 1;
-      if (!compile_fields(n, PyTuple_GET_ITEM(t, 3))) {
+      PyTypeObject *tp = reinterpret_cast<PyTypeObject *>(n.cls);
+      n.use_tp_alloc = (tp->tp_new == PyBaseObject_Type.tp_new && tp->tp_alloc != nullptr &&
+                        !(tp->tp_flags & Py_TPFLAGS_IS_ABSTRACT));
+      if (!compile_fields(n, PyTuple_GET_ITEM(t, 3), true)) {
         delete plan;
         return nullptr;
       }
       break;
+    }
     case TKind::TypedDict:
       n.cls = PyTuple_GET_ITEM(t, 2);
-      if (!compile_fields(n, PyTuple_GET_ITEM(t, 3))) {
+      if (!compile_fields(n, PyTuple_GET_ITEM(t, 3), false)) {
         delete plan;
         return nullptr;
       }
@@ -750,6 +994,24 @@ inline size_t find_field(const TNode &n, const char *s, size_t len, size_t guess
   if (guess < nf && n.fields[guess].key_len == len && memcmp(n.fields[guess].key, s, len) == 0) {
     return guess;
   }
+  if (!n.has_long_field && (len >= 64 || !(n.field_len_mask & (uint64_t(1) << len)))) {
+    return nf;
+  }
+  if (!n.field_table.empty()) {
+    uint32_t h = hash_bytes32(s, len);
+    const TFieldSlot *tab = n.field_table.data();
+    size_t mask = n.field_table_mask;
+    for (size_t pos = h & mask;; pos = (pos + 1) & mask) {
+      int32_t f = tab[pos].field;
+      if (f < 0) {
+        return nf;
+      }
+      if (tab[pos].hash == h && n.fields[size_t(f)].key_len == len &&
+          memcmp(n.fields[size_t(f)].key, s, len) == 0) {
+        return size_t(f);
+      }
+    }
+  }
   for (size_t f = 0; f < nf; f++) {
     if (n.fields[f].key_len == len && memcmp(n.fields[f].key, s, len) == 0) {
       return f;
@@ -842,11 +1104,41 @@ template <class Src> struct TypedDecoder {
     }
     switch (n.kind) {
     case TKind::Any:
-    case TKind::None:
-    case TKind::Bool:
-    case TKind::Int:
-    case TKind::Str:
       return src.any(v);
+    case TKind::None:
+      Py_RETURN_NONE;
+    case TKind::Bool:
+      if constexpr (std::is_same_v<Src, TapeSource>) {
+        return Py_NewRef(uint8_t(src.b.tape[v] >> 56) == 't' ? Py_True : Py_False);
+      } else {
+        return src.any(v);
+      }
+    case TKind::Int:
+      if constexpr (std::is_same_v<Src, TapeSource>) {
+        uint64_t word = src.b.tape[v];
+        uint8_t t = uint8_t(word >> 56);
+        if (t == 'l') {
+          int64_t iv;
+          memcpy(&iv, &src.b.tape[v + 1], 8);
+          return PyLong_FromLongLong(iv);
+        }
+        if (t == 'u') {
+          return PyLong_FromUnsignedLongLong(src.b.tape[v + 1]);
+        }
+        size_t slen;
+        const char *s = src.b.str_at(word, &slen);
+        return make_bigint(s, slen);
+      } else {
+        return src.any(v);
+      }
+    case TKind::Str:
+      if constexpr (std::is_same_v<Src, TapeSource>) {
+        size_t slen;
+        const char *s = src.b.str_at(src.b.tape[v], &slen);
+        return make_value_str(src.b.values, s, slen);
+      } else {
+        return src.any(v);
+      }
     case TKind::Float: {
       PyObject *r = src.real(v);
       if (r == nullptr && PyErr_ExceptionMatches(PyExc_OverflowError)) {
@@ -860,6 +1152,29 @@ template <class Src> struct TypedDecoder {
     case TKind::Union:
       return decode_as(n.dispatch[k], k, v);
     case TKind::Literal: {
+      if constexpr (std::is_same_v<Src, TapeSource>) {
+        if (k == 0 && n.none_lut != nullptr) {
+          return Py_NewRef(n.none_lut);
+        }
+        if (k == 1) {
+          PyObject *res = n.bool_lut[uint8_t(src.b.tape[v] >> 56) == 't' ? 1 : 0];
+          if (res != nullptr) {
+            return Py_NewRef(res);
+          }
+        } else if (k == 4 && !n.str_lut.empty()) {
+          size_t slen;
+          const char *s = src.b.str_at(src.b.tape[v], &slen);
+          if (PyObject *res = lookup_str_lut(n, s, slen)) {
+            return Py_NewRef(res);
+          }
+        } else if (k == 2 && !n.int_lut.empty() && uint8_t(src.b.tape[v] >> 56) == 'l') {
+          int64_t iv;
+          memcpy(&iv, &src.b.tape[v + 1], 8);
+          if (PyObject *res = lookup_int_lut(n, iv)) {
+            return Py_NewRef(res);
+          }
+        }
+      }
       PyObject *x = src.any(v);
       if (x == nullptr) {
         return nullptr;
@@ -875,6 +1190,29 @@ template <class Src> struct TypedDecoder {
       return invalid_value(x);
     }
     case TKind::Enum: {
+      if constexpr (std::is_same_v<Src, TapeSource>) {
+        if (k == 0 && n.none_lut != nullptr) {
+          return Py_NewRef(n.none_lut);
+        }
+        if (k == 1) {
+          PyObject *res = n.bool_lut[uint8_t(src.b.tape[v] >> 56) == 't' ? 1 : 0];
+          if (res != nullptr) {
+            return Py_NewRef(res);
+          }
+        } else if (k == 4 && !n.str_lut.empty()) {
+          size_t slen;
+          const char *s = src.b.str_at(src.b.tape[v], &slen);
+          if (PyObject *res = lookup_str_lut(n, s, slen)) {
+            return Py_NewRef(res);
+          }
+        } else if (k == 2 && !n.int_lut.empty() && uint8_t(src.b.tape[v] >> 56) == 'l') {
+          int64_t iv;
+          memcpy(&iv, &src.b.tape[v + 1], 8);
+          if (PyObject *res = lookup_int_lut(n, iv)) {
+            return Py_NewRef(res);
+          }
+        }
+      }
       PyObject *x = src.any(v);
       if (x == nullptr) {
         return nullptr;
@@ -904,6 +1242,129 @@ template <class Src> struct TypedDecoder {
       PyObject *out = list ? PyList_New(Py_ssize_t(len)) : PyTuple_New(Py_ssize_t(len));
       if (out == nullptr) {
         return nullptr;
+      }
+      if constexpr (std::is_same_v<Src, TapeSource>) {
+        if (list) {
+          const TNode &cn = plan.nodes[size_t(n.child)];
+          const uint64_t *tape = src.b.tape;
+          size_t end = size_t(tape[v] & 0xFFFFFFFF) - 1;
+          if (cn.kind == TKind::Int) {
+            size_t j = 0;
+            for (size_t pos = v + 1; pos < end; j++) {
+              uint64_t word = tape[pos];
+              uint8_t t = uint8_t(word >> 56);
+              PyObject *x;
+              if (t == 'l') {
+                int64_t iv;
+                memcpy(&iv, &tape[pos + 1], 8);
+                pos += 2;
+                x = PyLong_FromLongLong(iv);
+              } else if (t == 'u') {
+                uint64_t uv = tape[pos + 1];
+                pos += 2;
+                x = PyLong_FromUnsignedLongLong(uv);
+              } else if (t == 'Z') {
+                size_t slen;
+                const char *s = src.b.str_at(word, &slen);
+                pos++;
+                x = make_bigint(s, slen);
+              } else {
+                expected(cn, src.kind(pos));
+                err.path.push_back({nullptr, j});
+                Py_DECREF(out);
+                return nullptr;
+              }
+              if (x == nullptr) {
+                err.path.push_back({nullptr, j});
+                Py_DECREF(out);
+                return nullptr;
+              }
+              PyList_SET_ITEM(out, Py_ssize_t(j), x);
+            }
+            return out;
+          }
+          if (cn.kind == TKind::Float) {
+            size_t j = 0;
+            for (size_t pos = v + 1; pos < end; j++) {
+              uint64_t word = tape[pos];
+              uint8_t t = uint8_t(word >> 56);
+              PyObject *x;
+              if (t == 'd') {
+                double dv;
+                memcpy(&dv, &tape[pos + 1], 8);
+                pos += 2;
+                x = PyFloat_FromDouble(dv);
+              } else if (t == 'l') {
+                int64_t iv;
+                memcpy(&iv, &tape[pos + 1], 8);
+                pos += 2;
+                x = PyFloat_FromDouble(double(iv));
+              } else if (t == 'u') {
+                uint64_t uv = tape[pos + 1];
+                pos += 2;
+                x = PyFloat_FromDouble(double(uv));
+              } else if (t == 'Z') {
+                x = src.real(pos);
+                pos++;
+                if (x == nullptr && PyErr_ExceptionMatches(PyExc_OverflowError)) {
+                  PyErr_Clear();
+                  err.set("Integer out of range for `float`");
+                }
+              } else {
+                expected(cn, src.kind(pos));
+                err.path.push_back({nullptr, j});
+                Py_DECREF(out);
+                return nullptr;
+              }
+              if (x == nullptr) {
+                err.path.push_back({nullptr, j});
+                Py_DECREF(out);
+                return nullptr;
+              }
+              PyList_SET_ITEM(out, Py_ssize_t(j), x);
+            }
+            return out;
+          }
+          if (cn.kind == TKind::Str) {
+            size_t j = 0;
+            KeyCacheEntry *vc = src.b.values;
+            for (size_t pos = v + 1; pos < end; j++) {
+              uint64_t word = tape[pos];
+              if (uint8_t(word >> 56) != '"') {
+                expected(cn, src.kind(pos));
+                err.path.push_back({nullptr, j});
+                Py_DECREF(out);
+                return nullptr;
+              }
+              size_t slen;
+              const char *s = src.b.str_at(word, &slen);
+              pos++;
+              PyObject *x = make_value_str(vc, s, slen);
+              if (x == nullptr) {
+                err.path.push_back({nullptr, j});
+                Py_DECREF(out);
+                return nullptr;
+              }
+              PyList_SET_ITEM(out, Py_ssize_t(j), x);
+            }
+            return out;
+          }
+          if (cn.kind == TKind::Bool) {
+            size_t j = 0;
+            for (size_t pos = v + 1; pos < end; j++) {
+              uint8_t t = uint8_t(tape[pos] >> 56);
+              if (t != 't' && t != 'f') {
+                expected(cn, src.kind(pos));
+                err.path.push_back({nullptr, j});
+                Py_DECREF(out);
+                return nullptr;
+              }
+              pos++;
+              PyList_SET_ITEM(out, Py_ssize_t(j), Py_NewRef(t == 't' ? Py_True : Py_False));
+            }
+            return out;
+          }
+        }
       }
       bool ok = src.elements(v, [&](size_t j, Ref e) {
         PyObject *x = decode(n.child, e);
@@ -954,6 +1415,71 @@ template <class Src> struct TypedDecoder {
       PyObject *out = count > 5 ? _PyDict_NewPresized(Py_ssize_t(count)) : PyDict_New();
       if (out == nullptr) {
         return nullptr;
+      }
+      if constexpr (std::is_same_v<Src, TapeSource>) {
+        const TNode &cn = plan.nodes[size_t(n.child)];
+        if (cn.kind == TKind::Str || cn.kind == TKind::Int) {
+          const uint64_t *tape = src.b.tape;
+          size_t end = size_t(tape[v] & 0xFFFFFFFF) - 1;
+          KeyCacheEntry *kc = src.b.keys;
+          KeyCacheEntry *vc = src.b.values;
+          for (size_t j = v + 1; j < end;) {
+            size_t klen;
+            const char *ks = src.b.str_at(tape[j], &klen);
+            size_t vi = j + 1;
+            uint64_t vw = tape[vi];
+            uint8_t vt = uint8_t(vw >> 56);
+            PyObject *x;
+            if (cn.kind == TKind::Str) {
+              if (vt != '"') {
+                expected(cn, src.kind(vi));
+                err.path.push_back(key_item(ks, klen));
+                Py_DECREF(out);
+                return nullptr;
+              }
+              size_t vlen;
+              const char *vs = src.b.str_at(vw, &vlen);
+              x = make_value_str(vc, vs, vlen);
+              j = vi + 1;
+            } else {
+              if (vt == 'l') {
+                int64_t iv;
+                memcpy(&iv, &tape[vi + 1], 8);
+                x = PyLong_FromLongLong(iv);
+                j = vi + 2;
+              } else if (vt == 'u') {
+                x = PyLong_FromUnsignedLongLong(tape[vi + 1]);
+                j = vi + 2;
+              } else if (vt == 'Z') {
+                size_t vlen;
+                const char *vs = src.b.str_at(vw, &vlen);
+                x = make_bigint(vs, vlen);
+                j = vi + 1;
+              } else {
+                expected(cn, src.kind(vi));
+                err.path.push_back(key_item(ks, klen));
+                Py_DECREF(out);
+                return nullptr;
+              }
+            }
+            if (x == nullptr) {
+              err.path.push_back(key_item(ks, klen));
+              Py_DECREF(out);
+              return nullptr;
+            }
+            PyObject *key = make_key(kc, ks, klen);
+            int rc = key == nullptr ? -1
+                                    : new_dict_set_item(out, key, x,
+                                                        reinterpret_cast<PyASCIIObject *>(key)->hash);
+            Py_XDECREF(key);
+            Py_DECREF(x);
+            if (rc != 0) {
+              Py_DECREF(out);
+              return nullptr;
+            }
+          }
+          return out;
+        }
       }
       bool ok = src.members(v, [&](const char *s, size_t len, Ref kr, Ref e) {
         PyObject *x = decode(n.child, e);
@@ -1072,7 +1598,7 @@ template <class Src> struct TypedDecoder {
       }
     }
     if (n.kind == TKind::TypedDict) {
-      PyObject *out = PyDict_New();
+      PyObject *out = nf > 5 ? _PyDict_NewPresized(Py_ssize_t(nf)) : PyDict_New();
       if (out == nullptr) {
         return nullptr;
       }
@@ -1086,13 +1612,24 @@ template <class Src> struct TypedDecoder {
       return out;
     }
     PyTypeObject *tp = reinterpret_cast<PyTypeObject *>(n.cls);
-    PyObject *out = tp->tp_new(tp, typed_empty_tuple, nullptr);
+    PyObject *out = n.use_tp_alloc ? tp->tp_alloc(tp, 0) : tp->tp_new(tp, typed_empty_tuple, nullptr);
     if (out == nullptr) {
       return nullptr;
     }
     // Like the dataclass's __init__, but past a frozen dataclass's __setattr__.
     for (size_t f = 0; f < nf; f++) {
-      if (vals.v[f] != nullptr && PyObject_GenericSetAttr(out, n.fields[f].name, vals.v[f]) < 0) {
+      if (vals.v[f] == nullptr) {
+        continue;
+      }
+      const TField &tf = n.fields[f];
+      if (tf.slot_offset >= 0 && Py_IS_TYPE(out, tp)) {
+        PyObject **slot =
+            reinterpret_cast<PyObject **>(reinterpret_cast<char *>(out) + tf.slot_offset);
+        PyObject *old = *slot;
+        *slot = vals.v[f];
+        vals.v[f] = nullptr; // transferred ownership directly to the slot
+        Py_XDECREF(old);
+      } else if (PyObject_GenericSetAttr(out, tf.name, vals.v[f]) < 0) {
         Py_DECREF(out);
         return nullptr;
       }

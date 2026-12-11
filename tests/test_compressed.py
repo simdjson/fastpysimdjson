@@ -446,3 +446,51 @@ def test_stream_single_pass_falls_back():
     comp = frames_of(STREAM, 32 << 10) + bytes.fromhex("28b52ffd") + b"\x00" * 9
     with pytest.raises(ValueError, match="zstd"):
         fastsimdjson.loads_many(comp, threads=4)
+
+
+def test_compressed_raw_fallback_edge_cases_and_reentrant():
+    import dataclasses
+
+    compressors = [gzip.compress]
+    if zstd is not None:
+        compressors.append(zstd.compress)
+
+    for compress in compressors:
+        # Fallback to json.loads on compressed bytes (lazy PyBytes wrap).
+        assert fastsimdjson.loads(compress(b"[1e400]")) == [float("inf")]
+        assert fastsimdjson.loads(compress(b'"\\ud800"')) == "\ud800"
+        with pytest.raises(fastsimdjson.JSONDecodeError) as want:
+            fastsimdjson.loads(b'{"a": tru}')
+        with pytest.raises(fastsimdjson.JSONDecodeError) as got:
+            fastsimdjson.loads(compress(b'{"a": tru}'))
+        assert (got.value.pos, got.value.lineno) == (want.value.pos, want.value.lineno)
+
+        # Empty compressed payload on a fresh scratch state.
+        fastsimdjson.release()
+        assert fastsimdjson.decompress(compress(b""), max_size=0) == b""
+        with pytest.raises(fastsimdjson.JSONDecodeError):
+            fastsimdjson.loads(compress(b""))
+
+        # Re-entrant compressed loads inside __post_init__ must not clobber the
+        # outer call's scratch buffer.
+        inner = compress(b'{"v": "' + b"x" * 5000 + b'"}')
+
+        @dataclasses.dataclass
+        class Outer:
+            a: int
+            tail: str
+
+            def __post_init__(self):
+                assert fastsimdjson.loads(inner)["v"] == "x" * 5000
+                fastsimdjson.release()
+
+        outer = compress(b'{"a": 1, "tail": "' + b"y" * 2000 + b'"}')
+        res = fastsimdjson.loads(outer, type=Outer)
+        assert res == Outer(1, "y" * 2000)
+
+    # Single skippable-only zstd frame (0 decompressed bytes, never reserves).
+    skippable = bytes.fromhex("502a4d1800000000")
+    fastsimdjson.release()
+    assert fastsimdjson.decompress(skippable, max_size=0) == b""
+    with pytest.raises(fastsimdjson.JSONDecodeError):
+        fastsimdjson.loads(skippable)
