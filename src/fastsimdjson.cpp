@@ -178,6 +178,24 @@ struct EncodedKey {
   char text[ENCODED_KEY_MAX];
 };
 
+// An entry of a dict that dumpb sorts by key (OPT_SORT_KEYS): the start of
+// the key, as an integer in the order of the keys, decides most comparisons.
+struct SortEntry {
+  uint64_t prefix;
+  PyObject *key; // an exact str
+  PyObject *value;
+};
+
+// Memory that each call to dumpb would otherwise allocate: the start of the
+// output (a small one is copied from here to a bytes object of its size),
+// and the entries of small sorted dicts.
+struct DumpScratch {
+  static constexpr size_t OUT_SIZE = 4096;
+  static constexpr size_t MAX_ENTRIES = 64;
+  char out[OUT_SIZE];
+  SortEntry entries[MAX_ENTRIES];
+};
+
 struct ThreadParser {
   parser *ptr = nullptr;
   simdjson::dom::document *spare = nullptr;
@@ -196,6 +214,11 @@ struct ThreadParser {
   // fresh large allocation is mapped again and faults on every page.
   char *spare_out = nullptr;
   size_t spare_out_cap = 0;
+  DumpScratch *dump_scratch = nullptr; // see ScratchLease
+  void free_dump_scratch() {
+    delete dump_scratch;
+    dump_scratch = nullptr;
+  }
   void free_spare_out() {
     free(spare_out);
     spare_out = nullptr;
@@ -226,6 +249,7 @@ struct ThreadParser {
     delete spare;
     spare = nullptr;
     free_spare_out();
+    free_dump_scratch();
     if (caches_can_decref()) {
       clear_cache(key_cache);
       clear_cache(value_cache);
@@ -252,6 +276,7 @@ void release_thread_state() {
   delete g_thread_parser.spare;
   g_thread_parser.spare = nullptr;
   g_thread_parser.free_spare_out();
+  g_thread_parser.free_dump_scratch();
   clear_cache(g_thread_parser.key_cache);
   clear_cache(g_thread_parser.value_cache);
   g_thread_parser.clear_encoded_keys();
@@ -283,6 +308,30 @@ FSJ_NOINLINE void register_thread_cleanup_slow() {
   }
   Py_XDECREF(capsule);
 }
+
+// The thread's DumpScratch, for the time of a call. A nested call (from
+// default) finds none and allocates its own; one of them is kept.
+struct ScratchLease {
+  DumpScratch *ptr;
+  ScratchLease() {
+    ThreadParser &t = g_thread_parser;
+    ptr = t.dump_scratch;
+    t.dump_scratch = nullptr;
+    if (FSJ_UNLIKELY(ptr == nullptr)) {
+      ptr = new (std::nothrow) DumpScratch; // may be nullptr: done without
+    }
+  }
+  ScratchLease(const ScratchLease &) = delete;
+  ScratchLease &operator=(const ScratchLease &) = delete;
+  ~ScratchLease() {
+    ThreadParser &t = g_thread_parser;
+    if (FSJ_UNLIKELY(t.dump_scratch != nullptr)) {
+      delete ptr;
+    } else {
+      t.dump_scratch = ptr;
+    }
+  }
+};
 
 inline void register_thread_cleanup() {
   if (!g_thread_parser.cleanup_registered) {
@@ -2702,6 +2751,12 @@ struct OutBuf {
   bool as_bytes = false;
   PyObject *bytes = nullptr;
   explicit OutBuf(bool b = false) : as_bytes(b) {}
+  // Starts (as_bytes, nothing written) in memory of the caller, n bytes that
+  // outlive the output; larger outputs move to a bytes object.
+  void start_in(char *p, size_t n) {
+    buf = p;
+    cap = n;
+  }
   OutBuf(const OutBuf &) = delete;
   OutBuf &operator=(const OutBuf &) = delete;
   // A buffer up to this size goes to the thread's spare when it is freed.
@@ -2735,13 +2790,18 @@ struct OutBuf {
     }
     // As orjson: a bytes object of one page, doubled as needed (the sizes
     // matter to glibc, which may move a large buffer at each growth).
-    size_t c = cap == 0 ? 4096 - sizeof(PyBytesObject) : cap;
-    while (c < len + n + 1) {
+    size_t c = cap == 0 || (as_bytes && bytes == nullptr) ? 4096 - sizeof(PyBytesObject) : cap;
+    while (c < len + n + 1 || c < cap) {
       c *= 2;
     }
     if (as_bytes) {
       if (bytes == nullptr) {
         bytes = PyBytes_FromStringAndSize(nullptr, Py_ssize_t(c));
+        if (bytes != nullptr && buf != nullptr) {
+          // From start_in: all of it, as a resize keeps the bytes past len
+          // (encode_non_ascii_str has text there).
+          memcpy(PyBytes_AS_STRING(bytes), buf, cap);
+        }
       } else if (_PyBytes_Resize(&bytes, Py_ssize_t(c)) < 0) {
         bytes = nullptr;
       }
@@ -2761,7 +2821,7 @@ struct OutBuf {
   // The bytes written (as_bytes only); the buffer gives it up.
   PyObject *take_bytes() {
     if (bytes == nullptr) {
-      return PyBytes_FromStringAndSize(nullptr, 0);
+      return PyBytes_FromStringAndSize(buf, Py_ssize_t(len)); // empty, or from start_in
     }
     if (len >= cap / 2) {
       // At least half full: keep the allocation, as orjson does. Shrinking a
@@ -4071,9 +4131,92 @@ inline size_t first_escape(const char *s, size_t n) {
   return i;
 }
 
+inline uint64_t byteswap64(uint64_t x) {
+#ifdef _MSC_VER
+  return _byteswap_uint64(x);
+#else
+  return __builtin_bswap64(x);
+#endif
+}
+
+// The first 8 bytes of the compact ASCII str s as a big-endian integer,
+// zero-padded: in the order of the strings, or equal.
+inline uint64_t key_prefix(PyObject *s) {
+  const char *p = static_cast<const char *>(PyUnicode_DATA(s));
+  size_t n = size_t(PyUnicode_GET_LENGTH(s));
+#if FSJ_LITTLE_ENDIAN
+  // Under 8 bytes: one load ending with the terminating NUL (see encode_str).
+  return byteswap64(n >= 8 ? load_u64(p) : load_u64(p + n - 7) >> (8 * (7 - n)));
+#else
+  uint64_t v = 0;
+  for (size_t i = 0; i < 8; i++) {
+    v = (v << 8) | (i < n ? uint8_t(p[i]) : 0);
+  }
+  return v;
+#endif
+}
+
+// The same for any str: its first two code points. UTF-8 sorts as the code
+// points do.
+inline uint64_t code_point_prefix(PyObject *s) {
+  Py_ssize_t n = PyUnicode_GET_LENGTH(s);
+  int kind = PyUnicode_KIND(s);
+  const void *data = PyUnicode_DATA(s);
+  uint64_t a = n > 0 ? PyUnicode_READ(kind, data, 0) : 0;
+  uint64_t b = n > 1 ? PyUnicode_READ(kind, data, 1) : 0;
+  return (a << 32) | b;
+}
+
+// Whether the exact str s holds a surrogate, which UTF-8 cannot represent.
+inline bool has_surrogate(PyObject *s) {
+  int kind = PyUnicode_KIND(s);
+  if (kind == PyUnicode_1BYTE_KIND) {
+    return false;
+  }
+  const void *data = PyUnicode_DATA(s);
+  for (Py_ssize_t i = 0, n = PyUnicode_GET_LENGTH(s); i < n; i++) {
+    if ((PyUnicode_READ(kind, data, i) & 0xFFFFF800) == 0xD800) {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline bool operator<(const SortEntry &a, const SortEntry &b) {
+  if (a.prefix != b.prefix) {
+    return a.prefix < b.prefix;
+  }
+  if (!PyUnicode_IS_COMPACT_ASCII(a.key) || !PyUnicode_IS_COMPACT_ASCII(b.key)) {
+    return PyUnicode_Compare(a.key, b.key) < 0; // by code point
+  }
+  size_t na = size_t(PyUnicode_GET_LENGTH(a.key)), nb = size_t(PyUnicode_GET_LENGTH(b.key));
+  int c = memcmp(PyUnicode_DATA(a.key), PyUnicode_DATA(b.key), std::min(na, nb));
+  return c != 0 ? c < 0 : na < nb;
+}
+
+// The keys of a dict are distinct: no need for a stable sort.
+inline void sort_entries(SortEntry *e, size_t n) {
+  if (n > 24) {
+    std::sort(e, e + n);
+    return;
+  }
+  for (size_t i = 1; i < n; i++) {
+    SortEntry x = e[i];
+    size_t j = i;
+    for (; j > 0 && x < e[j - 1]; j--) {
+      e[j] = e[j - 1];
+    }
+    e[j] = x;
+  }
+}
+
 struct OrjsonEncoder {
   OutBuf out{true};
-  EncodedKey *keys = g_thread_parser.encoded_keys; // fetched once: TLS is slow
+  DumpScratch *scratch = nullptr; // borrowed; for the entries of sorted dicts
+  size_t scratch_used = 0;        // entries used by the dicts being encoded
+  // The thread's key cache: its address is fetched once (TLS is slow), but
+  // not the pointer, as default may call release(), which frees the cache.
+  EncodedKey *&keys = g_thread_parser.encoded_keys;
   PyObject *default_fn = nullptr; // borrowed
   unsigned long opts = 0;
   int depth = 0;         // containers being encoded
@@ -4245,8 +4388,8 @@ struct OrjsonEncoder {
     return 0;
   }
 
-  // A dict entry without OPT_NON_STR_KEYS or OPT_SORT_KEYS: the key must be
-  // an exact str (not a subclass, as with orjson).
+  // A dict entry without OPT_NON_STR_KEYS: the key must be an exact str (not
+  // a subclass, as with orjson).
   FSJ_ALWAYS_INLINE int encode_entry(PyObject *key, PyObject *value, bool first) {
     if (!PyUnicode_CheckExact(key)) {
       return fail("Dict key must be str");
@@ -4411,6 +4554,66 @@ struct OrjsonEncoder {
     return 0;
   }
 
+  // With OPT_SORT_KEYS, a dict (or the snapshot of its items) whose keys are
+  // all exact str: sorts references to the entries, not copies of the keys,
+  // which are then written through the cache. Returns 1, having done nothing,
+  // when there is another key, or one with surrogates (an error).
+  FSJ_NOINLINE int encode_dict_sorted(PyObject *o, PyObject *items) {
+    size_t n = size_t(items != nullptr ? PyList_GET_SIZE(items) : PyDict_GET_SIZE(o));
+    struct Entries { // from the scratch if they fit
+      OrjsonEncoder &enc;
+      size_t used;
+      std::unique_ptr<SortEntry[]> own;
+      SortEntry *ptr;
+      Entries(OrjsonEncoder &e, size_t count) : enc(e), used(e.scratch_used) {
+        if (e.scratch != nullptr && count <= DumpScratch::MAX_ENTRIES - used) {
+          ptr = e.scratch->entries + used;
+          e.scratch_used += count;
+        } else {
+          own.reset(new SortEntry[count]);
+          ptr = own.get();
+        }
+      }
+      ~Entries() { enc.scratch_used = used; }
+    } entries(*this, n);
+    SortEntry *e = entries.ptr;
+    Py_ssize_t pos = 0;
+    bool ascii = true;
+    for (size_t i = 0; i < n; i++) {
+      PyObject *key, *value;
+      if (items != nullptr) {
+        PyObject *pair = PyList_GET_ITEM(items, Py_ssize_t(i));
+        key = PyTuple_GET_ITEM(pair, 0);
+        value = PyTuple_GET_ITEM(pair, 1);
+      } else if (!PyDict_Next(o, &pos, &key, &value)) {
+        n = i;
+        break;
+      }
+      if (!PyUnicode_CheckExact(key)) {
+        return 1;
+      }
+      if (!PyUnicode_IS_COMPACT_ASCII(key)) {
+        if (has_surrogate(key)) {
+          return 1;
+        }
+        ascii = false;
+      }
+      e[i] = {ascii ? key_prefix(key) : 0, key, value};
+    }
+    if (!ascii) {
+      for (size_t i = 0; i < n; i++) {
+        e[i].prefix = code_point_prefix(e[i].key);
+      }
+    }
+    sort_entries(e, n);
+    for (size_t i = 0; i < n; i++) {
+      if (encode_entry(e[i].key, e[i].value, i == 0) < 0) {
+        return -1;
+      }
+    }
+    return 0;
+  }
+
   // With OPT_NON_STR_KEYS or OPT_SORT_KEYS: the text of every key first (so
   // its errors come before those of the values, as with orjson), sorted by
   // UTF-8 with OPT_SORT_KEYS.
@@ -4563,7 +4766,7 @@ struct OrjsonEncoder {
     }
     if (keys == nullptr) {
       register_thread_cleanup();
-      keys = g_thread_parser.encoded_keys = new (std::nothrow) EncodedKey[ENCODED_KEY_CACHE_SIZE];
+      keys = new (std::nothrow) EncodedKey[ENCODED_KEY_CACHE_SIZE];
     }
     int rc = 0;
 #ifdef Py_GIL_DISABLED
@@ -4582,7 +4785,10 @@ struct OrjsonEncoder {
       return -1;
     }
     if (opts & (OPT_NON_STR_KEYS | OPT_SORT_KEYS)) {
-      rc = encode_dict_collected(o, items);
+      rc = (opts & OPT_SORT_KEYS) ? encode_dict_sorted(o, items) : 1;
+      if (rc == 1) {
+        rc = encode_dict_collected(o, items);
+      }
     } else if (items != nullptr) {
       for (Py_ssize_t i = 0; rc == 0 && i < PyList_GET_SIZE(items); i++) {
         PyObject *pair = PyList_GET_ITEM(items, i);
@@ -4737,6 +4943,14 @@ bool orjson_options(PyObject *option, unsigned long *opts) {
   return true;
 }
 
+// The names of the arguments, interned, as those of calls in Python code are.
+PyObject *str_default = nullptr;
+PyObject *str_option = nullptr;
+
+inline bool is_name(PyObject *name, PyObject *interned, const char *text) {
+  return name == interned || PyUnicode_CompareWithASCIIString(name, text) == 0;
+}
+
 // dumpb(obj, /, default=None, option=None), as orjson.dumps.
 PyObject *dumpb(PyObject *, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
   PyObject *obj = nullptr, *dflt = nullptr, *option = nullptr;
@@ -4750,16 +4964,21 @@ PyObject *dumpb(PyObject *, PyObject *const *args, Py_ssize_t nargs, PyObject *k
   option = nargs > 2 ? args[2] : nullptr;
   for (Py_ssize_t i = 0; i < nkw; i++) {
     PyObject *name = PyTuple_GET_ITEM(kwnames, i);
-    if (PyUnicode_CompareWithASCIIString(name, "default") == 0 && dflt == nullptr) {
+    if (is_name(name, str_default, "default") && dflt == nullptr) {
       dflt = args[nargs + i];
-    } else if (PyUnicode_CompareWithASCIIString(name, "option") == 0 && option == nullptr) {
+    } else if (is_name(name, str_option, "option") && option == nullptr) {
       option = args[nargs + i];
     } else {
       PyErr_Format(PyExc_TypeError, "dumpb() got an unexpected keyword argument '%U'", name);
       return nullptr;
     }
   }
+  ScratchLease scratch; // outlives e
   OrjsonEncoder e;
+  if (scratch.ptr != nullptr) {
+    e.scratch = scratch.ptr;
+    e.out.start_in(scratch.ptr->out, DumpScratch::OUT_SIZE);
+  }
   if (dflt != nullptr) {
     // Any object, as orjson: calling one that is not callable (even None)
     // fails, and becomes the __cause__ of the error.
@@ -7188,6 +7407,8 @@ struct DumpRun : PoolTask {
       c.e.reset(new OrjsonEncoder()); // uses this thread's key cache
       c.e->default_fn = dflt;
       c.e->opts = opts;
+      ScratchLease scratch;
+      c.e->scratch = scratch.ptr;
       size_t records = bounds[i + 1] - bounds[i];
       size_t seen = done_records.load(std::memory_order_relaxed);
       if (seen > 0) {
@@ -7195,6 +7416,7 @@ struct DumpRun : PoolTask {
         c.e->out.reserve(per_record * records + per_record * records / 8);
       }
       failed = encode_lines(*c.e, items, bounds[i], bounds[i + 1]) < bounds[i + 1];
+      c.e->scratch = nullptr; // c.e outlives scratch
       if (!failed) {
         done_bytes.fetch_add(c.e->out.len, std::memory_order_relaxed);
         done_records.fetch_add(records, std::memory_order_relaxed);
@@ -7325,7 +7547,9 @@ PyObject *dumpb_many(PyObject *, PyObject *args, PyObject *kwargs) {
 #else
   (void)given;
 #endif
+  ScratchLease scratch;
   OrjsonEncoder e;
+  e.scratch = scratch.ptr;
   e.default_fn = dflt;
   e.opts = opts;
   try {
@@ -8571,6 +8795,13 @@ int exec_fastsimdjson(PyObject *module) {
       Py_CLEAR(json_JSONEncoder);
       Py_CLEAR(json_raw_decode);
       Py_CLEAR(io_open);
+      return -1;
+    }
+  }
+  if (str_option == nullptr) {
+    str_default = PyUnicode_InternFromString("default");
+    str_option = str_default ? PyUnicode_InternFromString("option") : nullptr;
+    if (str_option == nullptr) {
       return -1;
     }
   }
