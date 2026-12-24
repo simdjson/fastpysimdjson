@@ -111,9 +111,9 @@ def test_zstd_frames_to_other_functions(server):
     data = fastsimdjson.fetch(url)
     assert data == body
     expected = [json.loads(line) for line in NDJSON.splitlines()]
-    assert fastsimdjson.loads_many(data, threads=4) == expected
+    assert fastsimdjson.loads_many(data, threads=4, compressed=True) == expected
     pa = pytest.importorskip("pyarrow")
-    table = pa.table(fastsimdjson.loads_arrow(data, threads=4))
+    table = pa.table(fastsimdjson.loads_arrow(data, threads=4, compressed=True))
     assert table.num_rows == len(expected)
     assert table.column("i").to_pylist() == [e["i"] for e in expected]
 
