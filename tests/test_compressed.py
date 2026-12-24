@@ -112,6 +112,7 @@ READERS = [
     ("loads_many threads", lambda data, **kw: fastsimdjson.loads_many(data, threads=2, **kw)),
     ("parse_many", lambda data, **kw: [d.as_dict() for d in fastsimdjson.parse_many(data, **kw)]),
     ("map_many", lambda data, **kw: fastsimdjson.map_many(str, data, **kw)),
+    ("count_many", fastsimdjson.count_many),
     ("loads_arrow", lambda data, **kw: fastsimdjson.loads_arrow(data, **kw).num_rows),
 ]
 
