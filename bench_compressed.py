@@ -117,7 +117,7 @@ def query(data, t):
     """The number of active records with a positive score."""
     hits = fastsimdjson.map_many(
         lambda r: True if r[0] and r[1] > 0 else None, data, fields=["/active", "/score"],
-        drop_none=True, threads=t,
+        drop_none=True, threads=t, compressed=True,
     )
     return len(hits)
 
@@ -127,7 +127,7 @@ WHERE = {"/active": True, "/score": (">", 0)}
 
 def count(data, t):
     """The query, with no Python object made for the records."""
-    return fastsimdjson.count_many(data, where=WHERE, threads=t)
+    return fastsimdjson.count_many(data, where=WHERE, threads=t, compressed=True)
 
 
 def streams(path):
@@ -140,7 +140,7 @@ def streams(path):
         assert query(data, THREADS[-1]) == want, name
         assert count(data, THREADS[-1]) == want, name
     for label, fn in (
-        ("`loads_many`", lambda data, t: fastsimdjson.loads_many(data, threads=t)),
+        ("`loads_many`", lambda data, t: fastsimdjson.loads_many(data, threads=t, compressed=True)),
         ("`map_many`, query", query),
         ("`count_many`, the query as `where=`", count),
     ):
@@ -153,9 +153,9 @@ def streams(path):
 def arrow(path):
     raw, inputs = load(path)
     for label, fn in (
-        ("`loads_arrow`", lambda data, t: fastsimdjson.loads_arrow(data, threads=t)),
+        ("`loads_arrow`", lambda data, t: fastsimdjson.loads_arrow(data, threads=t, compressed=True)),
         ("`json_to_msgpack`",
-         lambda data, t: fastsimdjson.json_to_msgpack(data, ndjson=True, threads=t)),
+         lambda data, t: fastsimdjson.json_to_msgpack(data, ndjson=True, threads=t, compressed=True)),
     ):
         print(f"\n{label}")
         header("input", *(f"{t} threads" for t in THREADS))
@@ -173,7 +173,7 @@ def documents(paths):
         gz = gzip.compress(raw, 6)
         speeds = {
             "plain": best(lambda: fastsimdjson.loads(raw), len(raw), 10),
-            "gzip": best(lambda: fastsimdjson.loads(gz), len(raw), 10),
+            "gzip": best(lambda: fastsimdjson.loads(gz, compressed=True), len(raw), 10),
             "json": best(lambda: json.loads(gzip.decompress(gz)), len(raw), 10),
         }
         for k, v in speeds.items():

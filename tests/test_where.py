@@ -433,11 +433,11 @@ def test_where_frames(with_size, threads):
     frames = frames_of(STREAM, 32 << 10, with_size)
     for where in STREAM_WHERE:
         expected = [d for d in STREAM_DOCS if matches(d, where)]
-        assert fastsimdjson.count_many(frames, where=where, threads=threads) == len(expected)
-        assert list(fastsimdjson.loads_many(frames, where=where, fields="/i", threads=threads)) == [
+        assert fastsimdjson.count_many(frames, where=where, threads=threads, compressed=True) == len(expected)
+        assert list(fastsimdjson.loads_many(frames, where=where, fields="/i", threads=threads, compressed=True)) == [
             d["i"] for d in expected
         ]
-    assert fastsimdjson.count_many(frames, threads=threads) == len(STREAM_DOCS)
+    assert fastsimdjson.count_many(frames, threads=threads, compressed=True) == len(STREAM_DOCS)
 
 
 @pytest.mark.skipif(not FREE_THREADED, reason="threads= runs in parallel on free-threaded Python")
