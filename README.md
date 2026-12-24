@@ -806,7 +806,8 @@ The benchmark scripts need simdjson-data and the `bench` extra (orjson,
 jiter, msgspec, pysimdjson, cysimdjson). `bench.py` times `loads` against
 `json.loads`, orjson and jiter, `bench_lazy.py` times `parse` against pysimdjson and
 cysimdjson, `bench_dumps.py` times `dumps` against `json.dumps` and `dumpb`
-against orjson and msgspec, `bench_dump.py` times `dump` (writing to a file)
+against orjson and msgspec, `bench_small.py` times `dumpb` on small objects,
+`bench_dump.py` times `dump` (writing to a file)
 against `json.dump`, python-rapidjson and jsonyx, `bench_many.py` times
 `loads_many`, and `bench_minify.py` times `minify` against parsing and
 serializing again.
@@ -1060,6 +1061,19 @@ mostly not ASCII, and on `semanticscholar-corpus.json`. `dumpb` is
 `json`. The comparison was run on a processor
 with AVX-512, which `dumpb` and orjson both use to escape strings; other x64
 processors use SSE2 and ARM processors NEON.
+
+Small objects, as in messages and log records, encoded again and again
+(`bench_small.py`), without and with sorted keys (`OPT_SORT_KEYS`, and
+`order="sorted"` with msgspec). Same processor, Python 3.15.2, orjson 3.13.0,
+msgspec 0.23.0. Nanoseconds per call:
+
+| object | `dumpb` | orjson | msgspec | `dumpb`, sorted | orjson, sorted | msgspec, sorted |
+|---|---:|---:|---:|---:|---:|---:|
+| `1` | 23 | 51 | 29 | 35 | 58 | 28 |
+| `{"foo": 123, "bar": "abc"}` | 49 | 74 | 55 | 71 | 96 | 78 |
+| `{"foo": 123, "bar": "abc", "abc": [1, 2, 3]}` | 70 | 92 | 90 | 94 | 118 | 126 |
+| 12 keys, integers | 114 | 150 | 183 | 179 | 233 | 286 |
+| 40 keys, integers | 313 | 456 | 541 | 649 | 1204 | 1269 |
 
 ### `minify`
 
