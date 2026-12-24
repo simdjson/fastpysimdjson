@@ -850,3 +850,63 @@ def test_map_many_fn_is_freed():
     del fn
     gc.collect()
     assert ref() is None
+
+
+JOINS = {
+    "whitespace": lambda docs: "\n".join(docs),
+    "lines": lambda docs: "\n".join(docs) + "\n",
+    "json_seq": lambda docs: "".join("\x1e" + d + "\n" for d in docs),
+    "comma": lambda docs: " ,\n".join(docs),
+    "array": lambda docs: " [" + ", ".join(docs) + "] ",
+}
+
+
+# After a document that only json accepts, simdjson reads the input by regions
+# that end between two documents: these have separators and brackets in their
+# strings, and sizes on both sides of the first regions.
+@pytest.mark.parametrize("fmt", JOINS)
+@pytest.mark.parametrize("seed", range(8))
+def test_many_fallbacks(fmt, seed):
+    rng = random.Random(seed)
+    ascii_only = seed % 2 == 0
+    docs, only_json = [], []
+    for i in range(rng.choice([30, 400, 3000])):
+        bad = rng.random() < rng.choice([0.01, 0.3])
+        text = rng.choice(['"],[ \\', "a, b\n{", "}\t]", "\x1e x", "", "e" if ascii_only else "é😀,"])
+        value = rng.choice([i, text, [], {}, [i, [text]], {"k": text, "n": {"i": [i]}},
+                            [text] * rng.choice([5, 300])])
+        if bad:
+            docs.append('[1e400, %s]' % json.dumps(value, ensure_ascii=ascii_only))
+        else:
+            docs.append(json.dumps(value, ensure_ascii=ascii_only))
+        only_json.append(bad)
+    expected = [json.loads(d) for d in docs]
+    text = JOINS[fmt](docs)
+    for data in (text, text.encode()):
+        for kw in ({}, {"batch_size": 5000}):
+            assert list(fastsimdjson.loads_many(data, format=fmt, **kw)) == expected
+    views = list(fastsimdjson.parse_many(text, format=fmt))
+    assert [to_py(v) for v in views] == expected
+    # The documents that simdjson accepts are read by simdjson.
+    for v, bad, e in zip(views, only_json, expected):
+        assert not isinstance(e, (list, dict)) or isinstance(v, (list, dict)) == bad
+    assert fastsimdjson.count_many(text, format=fmt) == len(docs)
+    if fmt not in ("comma", "array"):
+        assert fastsimdjson.loads_many(text, format=fmt, threads=4) == expected
+
+
+# An error after fallbacks: the documents before it, then json's error, at its
+# place in the text.
+@pytest.mark.parametrize("fmt", JOINS)
+@pytest.mark.parametrize("bad", ['{"a": ]}', '[1 2', '"abc', "[1]]", "nul"])
+@pytest.mark.parametrize("before", [0, 3, 500])
+def test_error_after_fallbacks(fmt, bad, before):
+    docs = ["1e400", '["é"]', "1e400"] + ['{"é": [1, 2]}'] * before
+    text = JOINS[fmt](docs + [bad, "[7]"])
+    got = []
+    with pytest.raises(json.JSONDecodeError) as e:
+        for d in fastsimdjson.loads_many(text, format=fmt):
+            got.append(d)
+    good = [json.loads(d) for d in docs]
+    assert got[:len(good)] == good and len(got) <= len(good) + 1
+    assert e.value.doc == text and e.value.pos >= text.rindex(bad)

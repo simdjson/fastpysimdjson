@@ -2610,8 +2610,11 @@ PyObject *array_subscript(PyObject *self, PyObject *key) {
     if (list == nullptr) {
       return nullptr;
     }
-    for (Py_ssize_t j = 0, k = start; j < n; j++, k += step) {
-      PyObject *v = array_item(self, k);
+    // In the order of the array, whatever the sign of step: array_item goes on
+    // from the last element read, but going back starts over from the first.
+    for (Py_ssize_t i = 0; i < n; i++) {
+      Py_ssize_t j = step > 0 ? i : n - 1 - i;
+      PyObject *v = array_item(self, start + j * step);
       if (v == nullptr) {
         Py_DECREF(list);
         return nullptr;
@@ -5268,6 +5271,10 @@ struct StreamObject {
   size_t close;
   PyObject *text;  // the input as str, built on the error path
   size_t text_len; // bytes of buf that `text` covers (len, or more for a chunk)
+  size_t seen_bytes;     // an offset in buf and its index in `text`, from which
+  Py_ssize_t seen_chars; // stream_char_index counts
+  size_t region;     // after a fallback: size of the next region (see stream_start)
+  size_t region_end; // end of the running stream, if it is a region (else 0)
   bool no_fallback;   // a chunk of a parallel run: do not call json (see run_chunk)
   bool need_fallback; // set instead of calling json, with no_fallback
   bool borrowed_parser; // p is this thread's chunk parser (not deleted)
@@ -5344,6 +5351,20 @@ PyObject *stream_text(StreamObject *s) {
   return s->text;
 }
 
+// Index in the text (already built) of the byte offset pos. Successive calls
+// count from the last offset, so that many fallbacks read the input once.
+Py_ssize_t stream_char_index(StreamObject *s, size_t pos) {
+  if (PyUnicode_IS_ASCII(s->text)) {
+    return Py_ssize_t(pos);
+  }
+  if (pos < s->seen_bytes) {
+    return char_index(s->buf, pos);
+  }
+  s->seen_chars += char_index(s->buf + s->seen_bytes, pos - s->seen_bytes);
+  s->seen_bytes = pos;
+  return s->seen_chars;
+}
+
 // Raises JSONDecodeError at byte offset pos of the input.
 void stream_error(StreamObject *s, const char *msg, size_t pos) {
   PyObject *text = stream_text(s);
@@ -5351,12 +5372,46 @@ void stream_error(StreamObject *s, const char *msg, size_t pos) {
     return;
   }
   PyObject *exc = PyObject_CallFunction(JSONDecodeError, "sOn", msg, text,
-                                        char_index(s->buf, pos));
+                                        stream_char_index(s, pos));
   if (exc != nullptr) {
     PyErr_SetObject(JSONDecodeError, exc);
     Py_DECREF(exc);
   }
 }
+
+// The first offset, at least `size` bytes after `at` (the start of a
+// document), that is between two documents; or `end`. It only has to be right
+// for valid documents: json decides at the first invalid one.
+size_t region_cut(const StreamObject *s, size_t at, size_t size, size_t end) {
+  using simdjson::stream_format;
+  char sep = s->format == stream_format::json_sequence ? '\x1e'
+             : s->format == stream_format::comma_delimited ||
+                     s->format == stream_format::comma_delimited_array
+                 ? ','
+                 : 0; // white space, or nothing after an object or array
+  size_t depth = 0;
+  for (size_t i = at; i < end; i++) {
+    char c = s->buf[i];
+    if (c == '"') {
+      for (i++; i < end && s->buf[i] != '"'; i++) {
+        i += s->buf[i] == '\\';
+      }
+    } else if (c == '[' || c == '{') {
+      depth++;
+    } else if (c == ']' || c == '}') {
+      depth -= depth > 0;
+      if (depth == 0 && sep == 0 && i + 1 - at >= size) {
+        return i + 1;
+      }
+    } else if (depth == 0 && i - at >= size && (sep == 0 ? json_space(c) : c == sep)) {
+      return i;
+    }
+  }
+  return end;
+}
+
+// Size of the first region after a fallback.
+constexpr size_t kFirstRegion = 1024;
 
 bool stream_start(StreamObject *s, size_t at) {
   delete s->stream;
@@ -5381,8 +5436,27 @@ bool stream_start(StreamObject *s, size_t at) {
       at = skip_separators(s, at);
     }
   }
+  // Starting indexes a whole batch (all the input, with separators), and may
+  // start a thread. After a fallback, there may be another one soon: read the
+  // input by regions of whole documents, each four times as large as the last
+  // one, until they reach the size of a batch.
+  size_t batch_size = s->batch_size;
+  s->region_end = 0;
+  if (s->region != 0) {
+    size_t from = skip_separators(s, at);
+    if (s->region < batch_size && from < end && s->region < end - from) {
+      size_t cut = region_cut(s, from, s->region, end);
+      if (cut < end) {
+        s->region_end = end = cut;
+        batch_size = cut - at; // in one batch
+      }
+    } else {
+      s->region = 0;
+    }
+  }
+  s->p->threaded = !s->chunk && s->region_end == 0;
   auto r = s->p->parse_many(reinterpret_cast<const uint8_t *>(s->buf) + at,
-                            at < end ? end - at : 0, s->batch_size, fmt);
+                            at < end ? end - at : 0, batch_size, fmt);
   simdjson::error_code err = std::move(r).get(*s->stream);
   if (err) {
     stream_error(s, simdjson::error_message(err), at);
@@ -5482,7 +5556,7 @@ PyObject *stream_fallback(StreamObject *s) {
   if (text == nullptr) {
     return nullptr;
   }
-  Py_ssize_t start = char_index(s->buf, at);
+  Py_ssize_t start = stream_char_index(s, at);
   PyObject *r = PyObject_CallFunction(json_raw_decode, "On", text, start);
   if (r == nullptr) {
     reraise_decode_error(); // as in loads
@@ -5514,6 +5588,7 @@ PyObject *stream_fallback(StreamObject *s) {
     return nullptr;
   }
   s->active = false; // resume with simdjson after this document
+  s->region = kFirstRegion;
   PyObject *keyed = nullptr; // where= and fields=: the first of repeated keys
   if (s->where != nullptr || s->fields != nullptr) {
     PyObject *k = PyObject_CallFunction(json_first_raw_decode, "On", text, start);
@@ -6119,6 +6194,11 @@ PyObject *stream_next_locked(StreamObject *s) {
       }
     }
     if (!(s->it != s->stream->end())) {
+      if (s->region_end != 0 && skip_separators(s, s->last_end) >= s->region_end) {
+        s->region *= 4; // the next region
+        s->active = false;
+        continue;
+      }
       // Anything but separators after the last document is an incomplete
       // document: let json report it.
       if (skip_separators(s, s->last_end) >= s->len) {
@@ -6407,6 +6487,8 @@ PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy, size_t thread
   s->active = false;
   s->base = 0;
   s->last_end = 0;
+  s->seen_bytes = s->region = s->region_end = 0;
+  s->seen_chars = 0;
   s->no_fallback = s->need_fallback = s->borrowed_parser = s->running = false;
   s->fields = nullptr;
   s->owns_fields = false;
@@ -6503,6 +6585,8 @@ StreamObject *stream_over(StreamObject *whole, size_t from, size_t to, bool chun
   s->active = false;
   s->base = 0;
   s->last_end = from;
+  s->seen_bytes = s->region = s->region_end = 0;
+  s->seen_chars = 0;
   s->prefix = block != nullptr ? prefix : whole->prefix;
   s->open = whole->open;
   s->close = whole->close;
