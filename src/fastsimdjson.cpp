@@ -24,6 +24,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -5854,12 +5855,16 @@ bool od_read(sjod::value v, WhereRead *x, bool py, PyObject **r, OdWalk &w) {
 }
 
 // Stores the value v of the fields that end at `node`, and the result of
-// the clauses that end there.
-bool od_found(sjod::value v, const FieldNode &node, OdWalk &w) {
-  size_t nfields = w.where != nullptr ? w.where->nfields : SIZE_MAX;
+// the clauses that end there. Filtered: with where=, or count_many; false for
+// fields= alone, whose loop over the documents is compiled without the rest.
+template <bool Filtered> bool od_found(sjod::value v, const FieldNode &node, OdWalk &w) {
+  size_t nfields = SIZE_MAX;
   bool clauses = false, py = false;
-  for (size_t e : node.ends) {
-    (e < nfields ? py : clauses) = true;
+  if constexpr (Filtered) {
+    nfields = w.where != nullptr ? w.where->nfields : SIZE_MAX;
+    for (size_t e : node.ends) {
+      (e < nfields ? py : clauses) = true;
+    }
   }
   if (!clauses) {
     PyObject *r = od_value(v, w);
@@ -5887,11 +5892,13 @@ bool od_found(sjod::value v, const FieldNode &node, OdWalk &w) {
   return true;
 }
 
-template <typename V> bool od_walk(V &&v, const FieldNode &node, OdWalk &w, bool root);
+template <bool Filtered, typename V>
+bool od_walk(V &&v, const FieldNode &node, OdWalk &w, bool root);
 
 // Visits the kid of `node` reached by the value v.
+template <bool Filtered>
 inline bool od_step(sjod::value v, const FieldNode &kid, OdWalk &w) {
-  return kid.ends.empty() ? od_walk(v, kid, w, false) : od_found(v, kid, w);
+  return kid.ends.empty() ? od_walk<Filtered>(v, kid, w, false) : od_found<Filtered>(v, kid, w);
 }
 
 // A scalar that the walk reaches (a document, or a step of a pointer):
@@ -5926,7 +5933,8 @@ template <typename V> bool od_check_scalar(V &&v, sjod::json_type t) {
 // bracket, separators, completeness) is checked, so that a malformed or
 // incomplete document cannot move where the next one starts. The values
 // that no pointer reaches are skipped without being checked.
-template <typename V> bool od_walk(V &&v, const FieldNode &node, OdWalk &w, bool root) {
+template <bool Filtered, typename V>
+bool od_walk(V &&v, const FieldNode &node, OdWalk &w, bool root) {
   sjod::json_type t;
   if (v.type().get(t)) {
     return false;
@@ -5968,7 +5976,7 @@ template <typename V> bool od_walk(V &&v, const FieldNode &node, OdWalk &w, bool
       for (size_t k = 0; k < n; k++) {
         if (!taken(k) && node.kids[k].key == key) {
           take(k);
-          if (!od_step(f.value(), node.kids[k], w)) {
+          if (!od_step<Filtered>(f.value(), node.kids[k], w)) {
             return false;
           }
           left--;
@@ -5994,7 +6002,7 @@ template <typename V> bool od_walk(V &&v, const FieldNode &node, OdWalk &w, bool
       for (size_t k = 0; k < n; k++) {
         if (node.kids[k].index == i && !taken(k)) {
           take(k);
-          if (!od_step(e, node.kids[k], w)) {
+          if (!od_step<Filtered>(e, node.kids[k], w)) {
             return false;
           }
           left--;
@@ -6014,7 +6022,7 @@ enum class OdStep { value, end, error, dom };
 
 // The fields of the next document (*out), the end, a Python error, or dom:
 // continue on the DOM path from last_end.
-OdStep od_next(StreamObject *s, PyObject **out) {
+template <bool Filtered> OdStep od_next(StreamObject *s, PyObject **out) {
   if (s->od == nullptr) {
     s->od = new (std::nothrow) OnDemand();
     if (s->od == nullptr) {
@@ -6053,19 +6061,29 @@ OdStep od_next(StreamObject *s, PyObject **out) {
     o.base = at;
     o.active = true;
   }
-  static const FieldNode no_fields;
-  const Filter *where = s->where;
-  const FieldNode &root = where != nullptr      ? where->od_root
-                          : s->fields != nullptr ? s->fields->root
-                                                 : no_fields;
-  size_t n = s->fields != nullptr ? s->fields->paths.size() : 0;
-  size_t nc = where != nullptr ? where->clauses.size() : 0;
+  const Filter *where = nullptr;
+  const FieldNode *root;
+  size_t n = 0;
+  size_t nc = 0;
   uint8_t res_stack[64];
-  std::vector<uint8_t> res_heap;
   uint8_t *res = res_stack;
-  if (nc > 64) {
-    res_heap.resize(nc);
-    res = res_heap.data();
+  std::conditional_t<Filtered, std::vector<uint8_t>, char> res_heap{};
+  if constexpr (Filtered) {
+    static const FieldNode no_fields;
+    where = s->where;
+    root = where != nullptr       ? &where->od_root
+           : s->fields != nullptr ? &s->fields->root
+                                  : &no_fields;
+    n = s->fields != nullptr ? s->fields->paths.size() : 0;
+    nc = where != nullptr ? where->clauses.size() : 0;
+    if (nc > 64) {
+      res_heap.resize(nc);
+      res = res_heap.data();
+    }
+  } else {
+    root = &s->fields->root;
+    n = s->fields->paths.size();
+    (void)res_heap;
   }
   for (;;) {
     if (!(o.it != o.stream.end())) {
@@ -6077,21 +6095,23 @@ OdStep od_next(StreamObject *s, PyObject **out) {
       return OdStep::dom;
     }
     std::fill(out, out + n, nullptr);
-    std::fill(res, res + nc, uint8_t(0));
     OdWalk w{out};
-    w.where = where;
-    w.res = res;
+    if constexpr (Filtered) {
+      std::fill(res, res + nc, uint8_t(0));
+      w.where = where;
+      w.res = res;
+    }
 #ifndef Py_GIL_DISABLED
     int gc_was_enabled = n > 0 ? PyGC_Disable() : 0;
 #endif
-    bool ok = od_walk(doc, root, w, true);
+    bool ok = od_walk<Filtered>(doc, *root, w, true);
 #ifndef Py_GIL_DISABLED
     if (gc_was_enabled) {
       PyGC_Enable();
     }
 #endif
     bool keep = ok;
-    if (ok && where != nullptr) {
+    if (Filtered && ok && where != nullptr) {
       keep = false;
       size_t k = 0;
       for (const auto &all : where->any) {
@@ -6134,7 +6154,8 @@ PyObject *od_stream_next(StreamObject *s, bool *dom) {
     heap.resize(n);
     out = heap.data();
   }
-  switch (od_next(s, out)) {
+  bool filtered = s->where != nullptr || s->fields == nullptr;
+  switch (filtered ? od_next<true>(s, out) : od_next<false>(s, out)) {
   case OdStep::end:
     return nullptr;
   case OdStep::error:
