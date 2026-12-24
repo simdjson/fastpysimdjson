@@ -894,8 +894,11 @@ PyObject *parse_buffer(const char *buf, size_t len, PyObject *original) {
 }
 
 // ---------------------------------------------------------------------------
-// Compressed input (src/compressed.h). Every function that reads JSON from a
-// buffer (not a str) decompresses gzip or zstd input first.
+// Compressed input (src/compressed.h). The functions that read JSON from a
+// buffer (not a str) decompress gzip or zstd input first with
+// compressed=True, and those that take the path of a file always do. Without
+// it, such input is invalid JSON: the caller may not expect a few bytes to
+// become gigabytes.
 // ---------------------------------------------------------------------------
 
 // The format of the bytes of arg, from their first bytes: codec::none for a
@@ -918,6 +921,26 @@ compressed::codec input_codec(PyObject *arg) {
                                            view.len < 4 ? size_t(view.len) : 4);
   PyBuffer_Release(&view);
   return c;
+}
+
+// The format of the bytes of arg in *c. When they are compressed but the
+// caller did not ask for it: false, with a JSONDecodeError.
+bool accept_codec(PyObject *arg, bool allowed, compressed::codec *c) {
+  *c = input_codec(arg);
+  if (*c == compressed::codec::none || allowed) {
+    return true;
+  }
+  PyObject *exc = PyObject_CallFunction(
+      JSONDecodeError, "ssn",
+      *c == compressed::codec::gzip
+          ? "Expecting value (the data is compressed with gzip: pass compressed=True to read it)"
+          : "Expecting value (the data is compressed with zstd: pass compressed=True to read it)",
+      "", Py_ssize_t(0));
+  if (exc != nullptr) {
+    PyErr_SetObject(JSONDecodeError, exc);
+    Py_DECREF(exc);
+  }
+  return false;
 }
 
 // The bytes of arg decompressed (gzip or zstd: a new bytes object) on up to
@@ -1004,14 +1027,15 @@ PyObject *decompressed_private(PyObject *, PyObject *args) {
 }
 
 // Calls Parse on the bytes of arg (bytes, str, bytearray or memoryview),
-// decompressed first if they are gzip or zstd.
+// decompressed first if they are gzip or zstd and `allowed` (compressed=).
 template <class F>
-PyObject *with_input_f(PyObject *arg, F &&Parse) {
+PyObject *with_input_f(PyObject *arg, F &&Parse, bool allowed) {
   if (PyBytes_Check(arg) ? compressed::detect(PyBytes_AS_STRING(arg),
                                               size_t(PyBytes_GET_SIZE(arg))) !=
                                compressed::codec::none
                          : !PyUnicode_Check(arg) && input_codec(arg) != compressed::codec::none) {
-    PyObject *d = decompressed_input(arg, 1);
+    compressed::codec c;
+    PyObject *d = accept_codec(arg, allowed, &c) ? decompressed_input(arg, 1) : nullptr;
     if (d == nullptr) {
       return nullptr;
     }
@@ -1061,8 +1085,33 @@ PyObject *with_input_f(PyObject *arg, F &&Parse) {
 }
 
 template <PyObject *(*Parse)(const char *, size_t, PyObject *)>
-PyObject *with_input(PyObject *arg) {
-  return with_input_f(arg, Parse);
+PyObject *with_input(PyObject *arg, bool allowed) {
+  return with_input_f(arg, Parse, allowed);
+}
+
+// The arguments of a function of one positional argument whose only keyword
+// is compressed=.
+bool take_compressed(const char *fname, Py_ssize_t nargs, PyObject *const *args,
+                     PyObject *kwnames, bool *allowed) {
+  *allowed = false;
+  if (nargs != 1) {
+    PyErr_Format(PyExc_TypeError, "%s() takes exactly one positional argument (%zd given)",
+                 fname, nargs);
+    return false;
+  }
+  for (Py_ssize_t k = 0; kwnames != nullptr && k < PyTuple_GET_SIZE(kwnames); k++) {
+    PyObject *name = PyTuple_GET_ITEM(kwnames, k);
+    if (PyUnicode_CompareWithASCIIString(name, "compressed") != 0) {
+      PyErr_Format(PyExc_TypeError, "%s() got an unexpected keyword argument '%U'", fname, name);
+      return false;
+    }
+    int truth = PyObject_IsTrue(args[nargs + k]);
+    if (truth < 0) {
+      return false;
+    }
+    *allowed = truth != 0;
+  }
+  return true;
 }
 
 // loads(data, type=T): the document as an instance of T.
@@ -1102,9 +1151,10 @@ PyObject *parse_typed(const char *buf, size_t len, PyObject *original, PyObject 
 
 // The type= keyword of a function that takes one positional argument: a
 // new reference to the plan of the type, Py_None for type=None or no
-// type, nullptr after an error.
+// type, nullptr after an error. And compressed= in *allowed, unless nullptr
+// (the function does not have it).
 PyObject *take_type(const char *fname, Py_ssize_t nargs, PyObject *const *args,
-                    PyObject *kwnames) {
+                    PyObject *kwnames, bool *allowed) {
   if (nargs != 1) {
     PyErr_Format(PyExc_TypeError, "%s() takes exactly one positional argument (%zd given)",
                  fname, nargs);
@@ -1114,6 +1164,14 @@ PyObject *take_type(const char *fname, Py_ssize_t nargs, PyObject *const *args,
   if (kwnames != nullptr) {
     for (Py_ssize_t k = 0; k < PyTuple_GET_SIZE(kwnames); k++) {
       PyObject *name = PyTuple_GET_ITEM(kwnames, k);
+      if (allowed != nullptr && PyUnicode_CompareWithASCIIString(name, "compressed") == 0) {
+        int truth = PyObject_IsTrue(args[nargs + k]);
+        if (truth < 0) {
+          return nullptr;
+        }
+        *allowed = truth != 0;
+        continue;
+      }
       if (PyUnicode_CompareWithASCIIString(name, "type") != 0) {
         PyErr_Format(PyExc_TypeError, "%s() got an unexpected keyword argument '%U'", fname,
                      name);
@@ -1127,13 +1185,16 @@ PyObject *take_type(const char *fname, Py_ssize_t nargs, PyObject *const *args,
 
 // Parses data (a new reference, or nullptr after an error) with the plan
 // (Py_None: no type), then releases both.
-PyObject *typed_parse_and_release(PyObject *data, PyObject *plan) {
+PyObject *typed_parse_and_release(PyObject *data, PyObject *plan, bool allowed) {
   PyObject *r = nullptr;
   if (data != nullptr) {
-    r = plan == Py_None ? with_input_f(data, parse_buffer)
-                        : with_input_f(data, [plan](const char *b, size_t n, PyObject *o) {
-                            return parse_typed(b, n, o, plan);
-                          });
+    r = plan == Py_None ? with_input_f(data, parse_buffer, allowed)
+                        : with_input_f(
+                              data,
+                              [plan](const char *b, size_t n, PyObject *o) {
+                                return parse_typed(b, n, o, plan);
+                              },
+                              allowed);
   }
   Py_XDECREF(data);
   Py_DECREF(plan);
@@ -1142,13 +1203,14 @@ PyObject *typed_parse_and_release(PyObject *data, PyObject *plan) {
 
 PyObject *loads(PyObject *, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
   if (nargs == 1 && kwnames == nullptr) {
-    return with_input<parse_buffer>(args[0]);
+    return with_input<parse_buffer>(args[0], false);
   }
-  PyObject *plan = take_type("loads", nargs, args, kwnames);
+  bool allowed = false;
+  PyObject *plan = take_type("loads", nargs, args, kwnames, &allowed);
   if (plan == nullptr) {
     return nullptr;
   }
-  return typed_parse_and_release(Py_NewRef(args[0]), plan);
+  return typed_parse_and_release(Py_NewRef(args[0]), plan, allowed);
 }
 
 // ---------------------------------------------------------------------------
@@ -1967,8 +2029,12 @@ PyObject *parse_lazy_buffer(const char *buf, size_t len, PyObject *original) {
   return view_of(d);
 }
 
-PyObject *parse(PyObject *, PyObject *arg) {
-  return with_input<parse_lazy_buffer>(arg);
+PyObject *parse(PyObject *, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+  bool allowed;
+  if (!take_compressed("parse", nargs, args, kwnames, &allowed)) {
+    return nullptr;
+  }
+  return with_input<parse_lazy_buffer>(args[0], allowed);
 }
 
 // ---------------------------------------------------------------------------
@@ -4396,31 +4462,33 @@ PyObject *read_file(PyObject *path) {
   return data;
 }
 
-// Parses data, a new reference (or nullptr after an error), and releases it.
+// Parses data (the bytes of a file), a new reference (or nullptr after an
+// error), and releases it.
 template <PyObject *(*Parse)(const char *, size_t, PyObject *)>
 PyObject *parse_and_release(PyObject *data) {
   if (data == nullptr) {
     return nullptr;
   }
-  PyObject *r = with_input<Parse>(data);
+  PyObject *r = with_input<Parse>(data, true);
   Py_DECREF(data);
   return r;
 }
 
 PyObject *load(PyObject *, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-  PyObject *plan = take_type("load", nargs, args, kwnames);
+  bool allowed = false;
+  PyObject *plan = take_type("load", nargs, args, kwnames, &allowed);
   if (plan == nullptr) {
     return nullptr;
   }
-  return typed_parse_and_release(PyObject_CallMethod(args[0], "read", nullptr), plan);
+  return typed_parse_and_release(PyObject_CallMethod(args[0], "read", nullptr), plan, allowed);
 }
 
 PyObject *load_file(PyObject *, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
-  PyObject *plan = take_type("load_file", nargs, args, kwnames);
+  PyObject *plan = take_type("load_file", nargs, args, kwnames, nullptr);
   if (plan == nullptr) {
     return nullptr;
   }
-  return typed_parse_and_release(read_file(args[0]), plan);
+  return typed_parse_and_release(read_file(args[0]), plan, true);
 }
 
 PyObject *parse_file(PyObject *, PyObject *path) {
@@ -5294,14 +5362,15 @@ bool stream_inflate(StreamObject *s, size_t threads) {
 // run_stream then reads its frames in blocks, or decompresses it all.
 PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy, size_t threads = 1,
                       bool defer_zstd = false) {
-  static const char *kwlist[] = {"data", "format", "batch_size", nullptr};
+  static const char *kwlist[] = {"data", "format", "batch_size", "compressed", nullptr};
   PyObject *data;
   OwnedRef decompressed; // the decompressed input, if it was compressed
   const char *format = "whitespace";
   Py_ssize_t batch_size = Py_ssize_t(simdjson::dom::DEFAULT_BATCH_SIZE);
-  if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|$sn",
+  int allowed = 0; // compressed=
+  if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|$snp",
                                    const_cast<char **>(kwlist), &data, &format,
-                                   &batch_size)) {
+                                   &batch_size, &allowed)) {
     return nullptr;
   }
   simdjson::stream_format fmt;
@@ -5326,7 +5395,11 @@ PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy, size_t thread
     return nullptr;
   }
   bool zstd_frames = false;
-  if (compressed::codec c = input_codec(data); c != compressed::codec::none) {
+  compressed::codec c;
+  if (!accept_codec(data, allowed != 0, &c)) {
+    return nullptr;
+  }
+  if (c != compressed::codec::none) {
     zstd_frames = defer_zstd && c == compressed::codec::zstd &&
                   (fmt == simdjson::stream_format::whitespace_delimited ||
                    fmt == simdjson::stream_format::newline_delimited);
@@ -6773,6 +6846,7 @@ bool arrow_schema_argument(PyObject *arg, simdjson_arrow::field *out) {
 struct ArrowReadArguments {
   simdjson_arrow::field schema;
   bool infer = true;
+  bool compressed = false; // gzip and zstd data are decompressed
   simdjson_arrow::ndjson_options options;
 };
 
@@ -6786,16 +6860,24 @@ bool arrow_read_arguments(const char *function, PyObject *args, PyObject *kwargs
   if (rest == nullptr && PyErr_Occurred()) {
     return false;
   }
-  static const char *kwlist[] = {"",           "schema", "block_size", "error_on_unknown_fields",
-                                 "validate_skipped", nullptr};
+  // compressed= is for loads_arrow: load_arrow_file always reads compressed files.
+  bool from_file = strcmp(function, "load_arrow_file") == 0;
+  static const char *names[] = {"",           "schema", "block_size", "error_on_unknown_fields",
+                                "validate_skipped", "compressed", nullptr};
+  const char *kwlist[7];
+  std::copy(names, names + 7, kwlist);
+  int compressed = from_file;
+  if (from_file) {
+    kwlist[5] = nullptr;
+  }
   PyObject *schema = Py_None;
   Py_ssize_t block_size = Py_ssize_t(out->options.block_size);
   int error_on_unknown_fields = 0, validate_skipped = 1;
-  std::string format = std::string("O|O$npp:") + function;
+  std::string format = std::string(from_file ? "O|O$npp:" : "O|O$nppp:") + function;
   int ok = PyArg_ParseTupleAndKeywords(args, rest, format.c_str(),
                                        const_cast<char **>(kwlist), first, &schema,
                                        &block_size, &error_on_unknown_fields,
-                                       &validate_skipped);
+                                       &validate_skipped, &compressed);
   Py_XDECREF(rest);
   if (!ok) {
     return false;
@@ -6804,6 +6886,7 @@ bool arrow_read_arguments(const char *function, PyObject *args, PyObject *kwargs
     PyErr_SetString(PyExc_ValueError, "block_size must be positive");
     return false;
   }
+  out->compressed = compressed != 0;
   out->options.block_size = size_t(block_size);
   out->options.threads = given ? size_t(threads) : 1;
   out->options.error_on_unknown_fields = error_on_unknown_fields != 0;
@@ -6932,7 +7015,11 @@ PyObject *read_arrow_frames(const char *in, size_t n, ArrowReadArguments &a) {
 // read it without the GIL. We read a copy of a bytearray or a memoryview,
 // whose bytes another thread could change meanwhile.
 PyObject *read_arrow_input(PyObject *data, ArrowReadArguments &a) {
-  if (input_codec(data) == compressed::codec::zstd) {
+  compressed::codec c;
+  if (!accept_codec(data, a.compressed, &c)) {
+    return nullptr;
+  }
+  if (c == compressed::codec::zstd) {
     // A single pass over the frames, if the data allows it. bytes and an mmap
     // are read in place; a bytearray or a memoryview could change meanwhile.
     PyObject *source = PyByteArray_Check(data) || PyMemoryView_Check(data)
@@ -6953,7 +7040,7 @@ PyObject *read_arrow_input(PyObject *data, ArrowReadArguments &a) {
       return r;
     }
   }
-  if (input_codec(data) != compressed::codec::none) {
+  if (c != compressed::codec::none) {
     PyObject *d = decompressed_input(data, a.options.threads);
     if (d == nullptr) {
       return nullptr;
@@ -7347,13 +7434,14 @@ PyObject *json_to_msgpack(PyObject *, PyObject *args, PyObject *kwargs) {
   if (rest == nullptr && PyErr_Occurred()) {
     return nullptr;
   }
-  static const char *kwlist[] = {"", "ndjson", "block_size", nullptr};
+  static const char *kwlist[] = {"", "ndjson", "block_size", "compressed", nullptr};
   PyObject *data;
-  int ndjson = 0;
+  int ndjson = 0, allowed = 0;
   simdjson_msgpack::msgpack_options options;
   Py_ssize_t block_size = Py_ssize_t(options.block_size);
-  int ok = PyArg_ParseTupleAndKeywords(args, rest, "O|$pn:json_to_msgpack",
-                                       const_cast<char **>(kwlist), &data, &ndjson, &block_size);
+  int ok = PyArg_ParseTupleAndKeywords(args, rest, "O|$pnp:json_to_msgpack",
+                                       const_cast<char **>(kwlist), &data, &ndjson, &block_size,
+                                       &allowed);
   Py_XDECREF(rest);
   if (!ok) {
     return nullptr;
@@ -7365,7 +7453,11 @@ PyObject *json_to_msgpack(PyObject *, PyObject *args, PyObject *kwargs) {
   options.threads = given ? size_t(threads) : 1;
   options.block_size = size_t(block_size);
   OwnedRef decompressed;
-  if (ndjson && input_codec(data) == compressed::codec::zstd) {
+  compressed::codec c;
+  if (!accept_codec(data, allowed != 0, &c)) {
+    return nullptr;
+  }
+  if (ndjson && c == compressed::codec::zstd) {
     // A single pass over the frames, if the data allows it (as loads_arrow).
     PyObject *source = PyByteArray_Check(data) || PyMemoryView_Check(data)
                            ? PyBytes_FromObject(data)
@@ -7385,7 +7477,7 @@ PyObject *json_to_msgpack(PyObject *, PyObject *args, PyObject *kwargs) {
       return r;
     }
   }
-  if (input_codec(data) != compressed::codec::none) {
+  if (c != compressed::codec::none) {
     decompressed.p = decompressed_input(data, options.threads);
     if (decompressed.p == nullptr) {
       return nullptr;
@@ -7525,9 +7617,16 @@ void raise_minify_error(PyObject *original, PyObject *copy, const char *msg) {
 // bytes and str are immutable, so minify reads them in place. A bytearray or
 // memoryview can be written by another thread once the GIL is released, so
 // those are copied first.
-PyObject *minify(PyObject *, PyObject *arg) {
+PyObject *minify(PyObject *, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
+  bool allowed;
+  compressed::codec c;
+  if (!take_compressed("minify", nargs, args, kwnames, &allowed) ||
+      !accept_codec(args[0], allowed, &c)) {
+    return nullptr;
+  }
+  PyObject *arg = args[0];
   OwnedRef decompressed;
-  if (input_codec(arg) != compressed::codec::none) {
+  if (c != compressed::codec::none) {
     decompressed.p = decompressed_input(arg, 1);
     if (decompressed.p == nullptr) {
       return nullptr;
@@ -7616,14 +7715,17 @@ PyMethodDef methods[] = {
     {"_parse_only", parse_only, METH_O, "Parse without building objects."},
     {"loads", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(loads)),
      METH_FASTCALL | METH_KEYWORDS,
-     "loads(data, /, *, type=None)\n--\n\n"
+     "loads(data, /, *, type=None, compressed=False)\n--\n\n"
      "Deserialize JSON to Python objects. With type (a dataclass, TypedDict, NamedTuple, "
      "enum, container, union, literal or scalar type), the document as an instance of the "
-     "type, checked: ValidationError otherwise."},
-    {"minify", minify, METH_O,
-     "minify(data, /)\n--\n\n"
+     "type, checked: ValidationError otherwise. With compressed, gzip or zstd data is "
+     "decompressed first; without, it is invalid JSON."},
+    {"minify", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(minify)),
+     METH_FASTCALL | METH_KEYWORDS,
+     "minify(data, /, *, compressed=False)\n--\n\n"
      "Remove insignificant whitespace from JSON and return bytes. "
-     "Does not parse or validate the document. An unterminated string raises JSONDecodeError."},
+     "Does not parse or validate the document. An unterminated string raises JSONDecodeError. "
+     "compressed as in loads."},
     {"dumps", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(dumps)),
      METH_VARARGS | METH_KEYWORDS,
      "Serialize obj to a JSON str. Same arguments and output as json.dumps."},
@@ -7635,21 +7737,24 @@ PyMethodDef methods[] = {
      "Serialize obj as JSON to fp (a file with a write method), like json.dump."},
     {"load", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(load)),
      METH_FASTCALL | METH_KEYWORDS,
-     "load(fp, /, *, type=None)\n--\n\n"
-     "Deserialize JSON from fp (a file with a read method), like json.load; type as in loads."},
+     "load(fp, /, *, type=None, compressed=False)\n--\n\n"
+     "Deserialize JSON from fp (a file with a read method), like json.load; type and "
+     "compressed as in loads."},
     {"load_file", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(load_file)),
      METH_FASTCALL | METH_KEYWORDS,
-     "load_file(path, /, *, type=None)\n--\n\nDeserialize the JSON file at path, like loads."},
+     "load_file(path, /, *, type=None)\n--\n\nDeserialize the JSON file at path, like "
+     "loads. A gzip or zstd file is decompressed."},
     {"parse_file", parse_file, METH_O,
-     "parse_file(path, /)\n--\n\nParse the JSON file at path lazily, like parse."},
+     "parse_file(path, /)\n--\n\nParse the JSON file at path lazily, like parse. "
+     "A gzip or zstd file is decompressed."},
     {"loads_many", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(loads_many)),
      METH_VARARGS | METH_KEYWORDS,
      "Iterate over the JSON documents of data (NDJSON, JSON Lines, ...), like loads; "
      "with threads=N, the list of the documents, built by N threads; with type=T, "
-     "the documents as instances of T (see loads)."},
+     "the documents as instances of T (see loads); compressed as in loads."},
     {"parse_many", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(parse_many)),
      METH_VARARGS | METH_KEYWORDS,
-     "Iterate over the JSON documents of data lazily, like parse."},
+     "Iterate over the JSON documents of data lazily, like parse; compressed as in loads."},
 #ifdef Py_GIL_DISABLED
     {"_stop_pool", stop_pool, METH_NOARGS, "Stop the worker threads (at exit)."},
 #endif
@@ -7661,14 +7766,16 @@ PyMethodDef methods[] = {
     {"loads_arrow", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(loads_arrow)),
      METH_VARARGS | METH_KEYWORDS,
      "loads_arrow(data, /, schema=None, *, block_size=1048576, error_on_unknown_fields=False, "
-     "validate_skipped=True, threads=None)\n--\n\n"
-     "Read NDJSON into Arrow record batches (an ArrowStream), given a schema or inferring it."},
+     "validate_skipped=True, compressed=False, threads=None)\n--\n\n"
+     "Read NDJSON into Arrow record batches (an ArrowStream), given a schema or inferring it. "
+     "compressed as in loads."},
     {"load_arrow_file",
      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(load_arrow_file)),
      METH_VARARGS | METH_KEYWORDS,
      "load_arrow_file(path, /, schema=None, *, block_size=1048576, "
      "error_on_unknown_fields=False, validate_skipped=True, threads=None)\n--\n\n"
-     "Read the NDJSON file at path into Arrow record batches, like loads_arrow."},
+     "Read the NDJSON file at path into Arrow record batches, like loads_arrow. "
+     "A gzip or zstd file is decompressed."},
     {"dumpb_arrow", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(dumpb_arrow)),
      METH_VARARGS | METH_KEYWORDS,
      "dumpb_arrow(data, /, *, write_nulls=True, threads=None)\n--\n\n"
@@ -7676,9 +7783,10 @@ PyMethodDef methods[] = {
     {"json_to_msgpack",
      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(json_to_msgpack)),
      METH_VARARGS | METH_KEYWORDS,
-     "json_to_msgpack(data, /, *, ndjson=False, block_size=1048576, threads=None)\n--\n\n"
+     "json_to_msgpack(data, /, *, ndjson=False, block_size=1048576, compressed=False, threads=None)\n--\n\n"
      "JSON (bytes, bytearray, memoryview or str) as MessagePack bytes, in the most compact "
-     "encoding. With ndjson, each document of the input becomes one MessagePack value."},
+     "encoding. With ndjson, each document of the input becomes one MessagePack value. "
+     "compressed as in loads."},
     {"msgpack_to_json",
      reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(msgpack_to_json)),
      METH_VARARGS | METH_KEYWORDS,
@@ -7689,12 +7797,13 @@ PyMethodDef methods[] = {
     {"map_many", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(map_many)),
      METH_VARARGS | METH_KEYWORDS,
      "map_many(fn, data, *, format, batch_size, threads, lazy, fields, default, type, "
-     "drop_none=False): the list of fn(doc) for the documents of data, with fn called in "
+     "drop_none=False, compressed=False): the list of fn(doc) for the documents of data, with fn called in "
      "the threads; with drop_none, the results that are None are left out."},
-    {"parse", parse, METH_O,
-     "parse(data, /)\n--\n\n"
+    {"parse", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(parse)),
+     METH_FASTCALL | METH_KEYWORDS,
+     "parse(data, /, *, compressed=False)\n--\n\n"
      "Parse JSON lazily: objects and arrays are returned as read-only views "
-     "(Object, Array) whose values are converted on access."},
+     "(Object, Array) whose values are converted on access. compressed as in loads."},
     {"decompress", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(decompress)),
      METH_VARARGS | METH_KEYWORDS,
      "decompress(data, /, *, max_size=None, threads=None)\n--\n\n"
@@ -7878,7 +7987,7 @@ def fetch(url, *, headers=None, timeout=None, max_size=None):
 
 Download url (a str or a urllib.request.Request) with urllib.request, asking
 for zstd or gzip (Accept-Encoding: zstd, gzip), and return the body as sent:
-every function of this module reads the compressed bytes. headers are added
+the functions of this module read it with compressed=True. headers are added
 to the request and may replace Accept-Encoding. ValueError if the server
 uses another Content-Encoding, or if the body exceeds max_size bytes."""
     import urllib.request

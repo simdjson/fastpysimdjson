@@ -40,8 +40,8 @@ Against the standard `json` module, `loads` is 3.5 times faster and `parse`
   `msgpack_to_json` convert directly, without building Python objects.
 * **Minify without parsing.** `minify` strips insignificant whitespace
   and returns `bytes`, without building Python objects.
-* **Compressed input.** gzip and zstd are recognized and decompressed
-  without a setting. zstd files made of many frames decompress on many
+* **Compressed input.** gzip and zstd files are decompressed as they are read,
+  and bytes with `compressed=True`. zstd files made of many frames decompress on many
   threads.
 * **Everywhere.** No dependencies; wheels for Linux (x64 and ARM), macOS
   (Intel and Apple silicon) and Windows, Python 3.10 to 3.15, including
@@ -307,21 +307,25 @@ file cannot be read.
 
 ### Compressed input: gzip and zstd
 
-Every function that reads JSON from `bytes`, `bytearray`, `memoryview` or
-a file also reads gzip and zstd data. The format is recognized from the
-first bytes, which no JSON text can start with, so there is nothing to
-set:
+The functions that take the path of a file (`load_file`, `parse_file`,
+`load_arrow_file`) also read gzip and zstd files. Those that take `bytes`,
+`bytearray` or `memoryview`, and `load`, do so with `compressed=True`. The
+format is recognized from the first bytes, which no JSON text can start with:
 
 ```python
 doc = fastsimdjson.load_file("data.json.gz")
-rows = fastsimdjson.loads_many(open("events.ndjson.zst", "rb").read(), threads=8)
+rows = fastsimdjson.loads_many(open("events.ndjson.zst", "rb").read(), threads=8, compressed=True)
 table = fastsimdjson.load_arrow_file("events.ndjson.zst", threads=8)
 raw = fastsimdjson.decompress(data, max_size=1 << 30)   # just the bytes
 ```
 
-This covers `loads`, `load`, `load_file`, `parse`, `parse_file`,
-`loads_many`, `parse_many`, `map_many`, `loads_arrow`, `load_arrow_file`,
-`json_to_msgpack` and `minify`. A `str` is text and is never decompressed.
+`compressed=` is an argument of `loads`, `load`, `parse`, `loads_many`,
+`parse_many`, `map_many`, `loads_arrow`, `json_to_msgpack` and `minify`.
+Without it, compressed data is invalid JSON and raises `JSONDecodeError`: a
+few bytes from an untrusted source cannot expand to gigabytes unless you ask
+for it. (Versions 2.2 and 2.3 decompressed the data in every case.) With it,
+data that is not compressed is read as it is. A `str` is text and is never
+decompressed.
 Most functions decompress the input in full, with the GIL released, and
 then parse it. Corrupted or truncated data raises `ValueError`.
 
@@ -374,7 +378,9 @@ results and errors are then the same as for the uncompressed input.
 `bytes` and raises `ValueError` if the data is neither gzip nor zstd. With
 `max_size`, it stops with `ValueError` as soon as the output would exceed
 that size, which protects against decompression bombs from untrusted
-sources. The other functions set no limit.
+sources: `loads(decompress(data, max_size=1 << 30))`. The other functions set
+no limit, with `compressed=True` or on a file. Do not use them on compressed
+data or files that you do not trust.
 
 ### Remote input: `fetch` and `load_url`
 
@@ -382,14 +388,15 @@ Over a network, the bytes on the wire cost more than parsing them. `fetch`
 downloads a URL with the standard `urllib.request` (no new dependency:
 proxies, certificates and `file://` URLs work as they do there), asks the
 server for compressed data with `Accept-Encoding: zstd, gzip`, and returns
-the body as sent. Since every function reads gzip and zstd, the
-compressed bytes go straight to the one you need:
+the body as sent. The compressed bytes go straight to the function you need,
+with `compressed=True` (which also reads a body that the server did not
+compress):
 
 ```python
 doc = fastsimdjson.load_url("https://example.com/data.json")
 data = fastsimdjson.fetch("https://example.com/events.ndjson.zst", timeout=30)
-table = fastsimdjson.loads_arrow(data, threads=8)   # zstd frames: a single pass
-rows = fastsimdjson.loads_many(data, threads=8)
+table = fastsimdjson.loads_arrow(data, threads=8, compressed=True)   # zstd frames: a single pass
+rows = fastsimdjson.loads_many(data, threads=8, compressed=True)
 ```
 
 * `url` is a `str` or a `urllib.request.Request`. `headers=` adds headers
@@ -398,9 +405,9 @@ rows = fastsimdjson.loads_many(data, threads=8)
 * A body sent with another `Content-Encoding` (`br`, `deflate` or several
   stacked) raises `ValueError`. A compressed file sent as is (say, a
   `.json.gz` without a `Content-Encoding`) is recognized from its first
-  bytes like any other input.
+  bytes.
 * `load_url(url, *, headers=None, timeout=None, max_size=None, threads=None)`
-  is `loads(fetch(url))`: it decompresses the body, zstd frames on up to
+  is `loads(fetch(url), compressed=True)`: it decompresses the body, zstd frames on up to
   `threads` threads, and parses it.
 * `max_size` stops with `ValueError` when the body exceeds that many bytes.
   In `load_url`, it also bounds the decompressed size, to guard against
@@ -1357,7 +1364,7 @@ What to take from it:
   ints made by the calling thread.
 
 **Whole documents in gzip**: the 22 files of the first benchmark, each
-gzipped, read with `loads` (the format is detected), against
+gzipped, read with `loads(data, compressed=True)`, against
 `json.loads(gzip.decompress(data))`. Over all the files, `loads` reads
 0.66 GB/s of plain JSON and 0.43 GB/s of gzipped JSON, against 0.12 GB/s
 for the standard library: 3.6 times as fast. The gain is largest on the
