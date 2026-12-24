@@ -561,6 +561,74 @@ def test_dumpb_key_cache():
     assert fastsimdjson.dumpb({key: 1}) == b'{"shared\xc3\xa9\\n":1}'
 
 
+def _sorted_reference(obj):
+    # json sorts by code point, as UTF-8 does.
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def test_dumpb_sort_keys():
+    sort = fastsimdjson.OPT_SORT_KEYS
+    rnd = random.Random(35)
+    alphabets = ["ab", "ab\0\"\\\n", "a\u00e9\u00ff", "ab\u00e9\u4e2d\uffff", "a\uffee\U0001f600\U0010ffff"]
+    for alphabet in alphabets:
+        for n in (0, 1, 2, 5, 24, 25, 64, 65, 300):
+            keys = ["".join(rnd.choices(alphabet, k=rnd.randrange(0, 20))) for _ in range(n)]
+            obj = {k: i for i, k in enumerate(keys)}
+            expected = _sorted_reference(obj)
+            for _ in range(3):  # the keys enter the cache
+                assert fastsimdjson.dumpb(obj, option=sort) == expected
+            assert fastsimdjson.dumpb(obj, option=sort | fastsimdjson.OPT_NON_STR_KEYS) == expected
+            assert fastsimdjson.dumpb_many([obj] * 3, option=sort) == (expected + b"\n") * 3
+    # Nested dicts, more entries in all than one call has room for.
+    nested = {"z": 1, "a": 2}
+    for i in range(100):
+        nested = {"z%d" % i: i, "b": nested, "a": [nested if i < 3 else i], "c": 0}
+    assert fastsimdjson.dumpb(nested, option=sort) == _sorted_reference(nested)
+
+
+def test_dumpb_sort_keys_errors():
+    # The errors of the keys come before those of the values, with or without
+    # other keys that are not ASCII.
+    for extra in ({}, {"\u00e9": 1}, {"\u4e2d": 1}):
+        with pytest.raises(TypeError, match="surrogates not allowed"):
+            fastsimdjson.dumpb({"a": {1}, "\ud800": 1, **extra}, option=fastsimdjson.OPT_SORT_KEYS)
+        with pytest.raises(TypeError, match="Dict key must be str"):
+            fastsimdjson.dumpb({"a": {1}, 5: 1, **extra}, option=fastsimdjson.OPT_SORT_KEYS)
+        with pytest.raises(TypeError, match="not JSON serializable: set"):
+            fastsimdjson.dumpb({"b": 1, "a": {1}, **extra}, option=fastsimdjson.OPT_SORT_KEYS)
+
+
+def test_dumpb_output_sizes():
+    # A small output is built in memory kept between calls, a larger one in
+    # the bytes object returned: sizes around the limits.
+    for n in [*range(0, 40), *range(480, 700), *range(3960, 4200), *range(8000, 8200), 100000]:
+        items = [1] * (n // 2)
+        out = fastsimdjson.dumpb(items)
+        assert out == b"[" + b",".join([b"1"] * len(items)) + b"]"
+        text = "x" * n
+        assert fastsimdjson.dumpb(text) == b'"' + text.encode() + b'"'
+        assert fastsimdjson.dumpb([text, 1]) == b'["' + text.encode() + b'",1]'
+    assert fastsimdjson.dumpb(1) + b"!" == b"1!"
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_dumpb_nested_calls(release):
+    # default may call dumpb (and release) while an output is being written.
+    def default(o):
+        if release:
+            fastsimdjson.release()
+        inner = {"y": sorted(o), "x": "\u00e9"}
+        return fastsimdjson.dumpb(inner, option=fastsimdjson.OPT_SORT_KEYS).decode()
+
+    for size in (1, 3000, 5000):
+        obj = {"k": {2, 1}, "text": "t" * size, "c": [{3}], "a": {"q": 1, "p": {4}}}
+        for option in (0, fastsimdjson.OPT_SORT_KEYS):
+            expected = json.dumps(obj, sort_keys=option != 0, separators=(",", ":"), ensure_ascii=False,
+                                  default=lambda o: '{"x":"\u00e9","y":[%s]}' % ",".join(map(str, sorted(o))))
+            for _ in range(3):
+                assert fastsimdjson.dumpb(obj, default=default, option=option) == expected.encode()
+
+
 orjson = None
 try:
     import orjson
