@@ -12,6 +12,8 @@ authors = [
 ]
 requires-python = ">=3.10"
 license = "Apache-2.0"
+# Ours, and those of the vendored code compiled into the wheels.
+license-files = ["LICENSE", "vendor/*-LICENSE"]
 keywords = ["json", "simdjson", "parser", "simd", "performance"]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
