@@ -116,6 +116,10 @@ def test_slices():
     for s in (slice(None), slice(3, 9), slice(None, None, -1), slice(1, 19, 3),
               slice(-5, None), slice(15, 2, -4), slice(30, 40)):
         assert a[s] == expected[s]
+    nested = [[i] if i % 3 else i for i in range(200)]
+    a = fastsimdjson.parse(json.dumps(nested))
+    for s in (slice(None, None, -1), slice(None, None, -7), slice(150, 20, -3)):
+        assert [to_py(v) for v in a[s]] == nested[s]
 
 
 def test_sequential_and_random_indexing():
