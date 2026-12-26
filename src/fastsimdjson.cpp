@@ -3404,13 +3404,17 @@ bool detect_avx512() {
   return (b & (1u << 16)) && (b & (1u << 30)) && (b & (1u << 31)); // F, BW, VL
 }
 
-// The n bytes at s (n <= 32), with the escapes in mask m (two or more),
+// The first n bytes of v (n <= 32), with the escapes in mask m (two or more),
 // written at p, which holds the bytes before the first escape. As
 // escape_block: every escape of the block before the next load. Out of
 // line: its stack buffer would weigh on every call of escape_into_avx512.
-FSJ_NOINLINE char *escape_block32(char *p, const char *s, size_t n, uint32_t m) {
-  char block[64] = {};
-  memcpy(block, s, n);
+// For the same target as its caller: SSE code would run with the upper halves
+// of the AVX registers in use, which is slow.
+__attribute__((target("avx512f,avx512bw,avx512vl"))) FSJ_NOINLINE char *
+escape_block32(char *p, __m256i v, size_t n, uint32_t m) {
+  char block[64];
+  _mm256_storeu_si256(reinterpret_cast<__m256i *>(block), v);
+  _mm256_storeu_si256(reinterpret_cast<__m256i *>(block + 32), _mm256_setzero_si256());
   size_t done = 0; // bytes of the block written
   do {
     size_t k = size_t(ctz64(m));
@@ -3448,7 +3452,7 @@ escape_into_avx512(char *p, const char *s, size_t len, bool escape_del) {
     }
     if (m != 0) {
       size_t n = full ? 32 : len; // bytes of the block
-      p = escape_block32(p, s, n, m);
+      p = escape_block32(p, v, n, m);
       if (!full) {
         return p;
       }
@@ -3479,14 +3483,15 @@ inline char *escape_into_wide(char *p, const char *s, size_t len, bool escape_de
 
 // Whether a str of the given kind (not ASCII) holds a character that json
 // escapes with ensure_ascii=False: a control character, '"' or '\\'.
-// Vectorized by the compiler.
+// Vectorized by the compiler: bad is a T, not a bool, as GCC 14 (which builds
+// the Linux wheels) does not vectorize a reduction to a bool.
 template <class T> bool wide_needs_escape(const T *d, size_t n) {
-  bool bad = false;
+  T bad = 0;
   for (size_t i = 0; i < n; i++) {
     T c = d[i];
-    bad |= (c < 0x20) | (c == '"') | (c == '\\');
+    bad |= T((c < 0x20) | (c == '"') | (c == '\\'));
   }
-  return bad;
+  return bad != 0;
 }
 // The same for an ASCII str, where json with ensure_ascii also escapes DEL.
 inline bool ascii_str_needs_escape(const uint8_t *d, size_t n, bool escape_del) {

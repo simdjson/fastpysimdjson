@@ -815,3 +815,45 @@ def test_dumps_nested_reuses_buffer():
         assert r == json.dumps(["y" * 200000, d(0), d(0)])
     fastsimdjson.release()
     assert fastsimdjson.dumps([1]) == "[1]"
+
+
+def test_escapes_at_every_position():
+    """Characters to escape, at each position of strings that end around the
+    size of the blocks (16 and 32 bytes), in each kind of str."""
+    def check(s):
+        for ascii in (True, False):
+            want = json.dumps(s, ensure_ascii=ascii)
+            assert fastsimdjson.dumps(s, ensure_ascii=ascii) == want
+            fp = io.StringIO()
+            fastsimdjson.dump(s, fp, ensure_ascii=ascii)
+            assert fp.getvalue() == want
+        assert fastsimdjson.dumpb(s) == want.encode()
+
+    special = '"\\\n\x00\x1f'
+    for n in (1, 7, 8, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65, 100):
+        for wide in ("", "\xe9", "\u20ac", "\U0001f600"):
+            for i in range(n):
+                c = special[i % len(special)]
+                check("a" * i + c + "b" * (n - i - 1) + wide)
+                check(wide + "a" * i + c * 2 + "b" * (n - i - 1) + '"')
+            for c in special + "\x7f !#[]":  # and those next to them
+                check(c * n + wide)
+            check("".join(special[i % 5] if i % 3 else "x" for i in range(n)) + wide)
+
+
+def test_escapes_in_long_strings():
+    """One character to escape anywhere in a long str, or none: whether the
+    str needs escaping is found many characters at a time."""
+    for n in (1024, 2047, 2048, 2049, 5000):
+        for fill, base in (("a", ""), ("\xe9", ""), ("\u20ac", ""), ("\U0001f600", ""),
+                           ("a", "\xe9"), ("a", "\u20ac"), ("a", "\U0001f600")):
+            plain = base + fill * n
+            strings = [plain]
+            # U+0122, U+0A22, U+5C5C...: the low byte is that of an escape.
+            for c in '"\\\x00\x1f\x7f !\u0122\u015c\u2200\u5c5c\U00010022\U0001005c':
+                for i in (0, 1, 15, 16, n // 2, n - 17, n - 1, n):
+                    strings.append(plain[:i] + c + plain[i:])
+            for s in strings:
+                want = json.dumps(s, ensure_ascii=False)
+                assert fastsimdjson.dumps(s, ensure_ascii=False) == want
+                assert fastsimdjson.dumpb(s) == want.encode()
