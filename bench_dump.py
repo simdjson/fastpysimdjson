@@ -7,8 +7,10 @@ dump writes in chunks.
 
 All encoders write the same text (rapidjson differs in the case of hex
 digits in \\u escapes): compact separators, non-ASCII characters
-as UTF-8 (pass --ascii to escape them instead). rapidjson.dump(chunk_size=65536)
-writes bytes, the others str. The writer discards what it receives. Each call
+as UTF-8 (pass --ascii to escape them instead). jsonyx streams (stream=True,
+since 2.7). rapidjson.dump(chunk_size=65536) writes str to a writer with an
+encoding attribute (even None), as a text file has, and bytes to others: both
+are timed. The others write str. The writer discards what it receives. Each call
 gets its own copy of a string (an encoder may cache the UTF-8 form of a str).
 
 Prints a Markdown table: the time of each encoder relative to the fastest,
@@ -48,6 +50,10 @@ class Null:
         pass
 
 
+class NullText(Null):
+    encoding = None  # rapidjson writes str
+
+
 class Keep:
     def __init__(self):
         self.parts = []
@@ -60,21 +66,20 @@ class Keep:
         return b"".join(self.parts).decode()
 
 
+class KeepText(Keep):
+    encoding = None
+
+
+RAPIDJSON_STR = "rapidjson (str)"
 ENCODERS = {
     "json": lambda o, f: json.dump(o, f, **KW),
     "fastsimdjson": lambda o, f: fastsimdjson.dump(o, f, **KW),
 }
 if jsonyx:
-    # Released versions have no stream argument yet.
-    try:
-        jsonyx.dump(0, Null(), stream=True)
-        _stream = {"stream": True}
-    except TypeError:
-        _stream = {}
     ENCODERS["jsonyx"] = lambda o, f: jsonyx.dump(
-        o, f, separators=(",", ":"), ensure_ascii=ASCII, end="", **_stream)
+        o, f, separators=(",", ":"), ensure_ascii=ASCII, end="", stream=True)
 if rapidjson:
-    ENCODERS["rapidjson"] = lambda o, f: rapidjson.dump(
+    ENCODERS["rapidjson (bytes)"] = ENCODERS[RAPIDJSON_STR] = lambda o, f: rapidjson.dump(
         o, f, ensure_ascii=ASCII, chunk_size=65536)
 
 
@@ -125,9 +130,8 @@ def copies(value, n):
     return [value] * n
 
 
-def best(fn, value, count, target=0.02, rounds=7):
-    """Nanoseconds per unit of count for fn(value, writer)."""
-    f = Null()
+def best(fn, value, count, f, target=0.02, rounds=7):
+    """Nanoseconds per unit of count for fn(value, f)."""
 
     def run(n):
         objs = copies(value, n)
@@ -153,17 +157,18 @@ def main():
     print("| :--- | " + " | ".join("---:" for _ in names) + " | ---: |")
     for case, value, count in CASES:
         outputs = []
-        for fn in ENCODERS.values():
-            k = Keep()
+        for name, fn in ENCODERS.items():
+            k = KeepText() if name == RAPIDJSON_STR else Keep()
             fn(value, k)
             outputs.append(k.text())
         # The same text, but rapidjson writes \u001F where json writes \u001f.
         for name, o in zip(names, outputs):
-            if name == "rapidjson":
+            if name.startswith("rapidjson"):
                 assert json.loads(o) == json.loads(outputs[0]), case
             else:
                 assert o == outputs[0], (case, name)
-        times = [best(fn, value, count) for fn in ENCODERS.values()]
+        times = [best(fn, value, count, NullText() if name == RAPIDJSON_STR else Null())
+                 for name, fn in ENCODERS.items()]
         low = min(times)
         print(f"| {case} | " + " | ".join(f"{t / low:.2f}x" for t in times)
               + f" | {low:.2f} ns |", flush=True)
@@ -174,7 +179,9 @@ MEMORY_WRITERS = [
     "fp.write(fastsimdjson.dumps(obj))",
     "json.dump",
     "jsonyx.dump",
-    "rapidjson.dump(chunk_size=65536)",
+    "jsonyx.dump(stream=True)",
+    "rapidjson.dump(chunk_size=65536), binary file",
+    "rapidjson.dump(chunk_size=65536), text file",
 ]
 
 
@@ -194,8 +201,11 @@ def memory_one(writer):
         "fp.write(fastsimdjson.dumps(obj))": lambda: ft.write(fastsimdjson.dumps(obj, **KW)),
         "json.dump": lambda: json.dump(obj, ft, **KW),
         "jsonyx.dump": lambda: jsonyx.dump(obj, ft, end="", **KW),
-        "rapidjson.dump(chunk_size=65536)":
+        "jsonyx.dump(stream=True)": lambda: jsonyx.dump(obj, ft, end="", stream=True, **KW),
+        "rapidjson.dump(chunk_size=65536), binary file":
             lambda: rapidjson.dump(obj, fb, ensure_ascii=ASCII, chunk_size=65536),
+        "rapidjson.dump(chunk_size=65536), text file":
+            lambda: rapidjson.dump(obj, ft, ensure_ascii=ASCII, chunk_size=65536),
     }[writer]
     fn()
     peak = peak_rss()

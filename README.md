@@ -1046,19 +1046,24 @@ the 886 MB GH Archive file into dataclasses at 1.82 GB/s on one thread,
 ### `dump` against `json.dump`, python-rapidjson and jsonyx
 
 `dump` writes to the file as it goes, in chunks of about 64 KiB, so the whole
-document is never in memory. python-rapidjson 1.26 and jsonyx 2.6.0 (which
-has no streaming option yet), a list of a million small dicts written to
-`/dev/null` as compact UTF-8 (`separators=(",", ":")`, `ensure_ascii=False`);
-the memory is the growth of the peak resident size
+document is never in memory. fastsimdjson 2.4.1 (the wheel from PyPI),
+python-rapidjson 1.26 and jsonyx 2.8.0, a list of a million small dicts
+written to `/dev/null` as compact UTF-8 (`separators=(",", ":")`,
+`ensure_ascii=False`); the memory is the growth of the peak resident size
 (`python bench_dump.py --memory`):
 
 | writer | time | peak memory |
 | :--- | ---: | ---: |
-| `fastsimdjson.dump` | 199 ms | < 1 MiB |
-| `fp.write(fastsimdjson.dumps(obj))` | 243 ms | 165 MiB |
-| `json.dump` | 3324 ms | < 1 MiB |
-| `jsonyx.dump` | 504 ms | 167 MiB |
-| `rapidjson.dump(chunk_size=65536)` | 446 ms | 30 MiB |
+| `fastsimdjson.dump` | 205 ms | < 1 MiB |
+| `fp.write(fastsimdjson.dumps(obj))` | 250 ms | 166 MiB |
+| `json.dump` | 3348 ms | < 1 MiB |
+| `jsonyx.dump` | 383 ms | 165 MiB |
+| `jsonyx.dump(stream=True)` | 777 ms | < 1 MiB |
+| `rapidjson.dump(chunk_size=65536), binary file` | 436 ms | 29 MiB |
+| `rapidjson.dump(chunk_size=65536), text file` | 512 ms | 29 MiB |
+
+With `stream=True`, jsonyx calls `fp.write` for each token, hence the longer
+time. python-rapidjson writes `str` to a text file and `bytes` to a binary one.
 
 `bench_dump.py` times the cases of
 [issue #19](https://github.com/simdjson/fastpysimdjson/issues/19), with the
@@ -1067,42 +1072,43 @@ time is per character for strings (of 65,536 characters), per call for the
 other values and per item for the large list (262,144 small dicts). The
 single values mostly measure the cost of a call. A long string that needs no
 escape is not transcoded: `dump` passes it to `fp.write` as it is (with
-`ensure_ascii=False`). In a string where every character needs an escape,
-python-rapidjson is up to 10% faster.
+`ensure_ascii=False`). jsonyx runs with `stream=True`; it is about 10% faster in
+a string of backslashes. python-rapidjson writes `bytes` or `str`, depending on
+the file; the others write `str`.
 
-| case | json | fastsimdjson | jsonyx | rapidjson | fastest time |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| 7-bit character | 12.12x | 1.00x | 5.73x | 7.50x | 0.14 ns |
-| 8-bit character | 14.41x | 1.00x | 6.83x | 35.88x | 0.12 ns |
-| 11-bit character | 7.20x | 1.00x | 3.58x | 18.35x | 0.23 ns |
-| 16-bit character | 7.21x | 1.00x | 3.58x | 28.12x | 0.23 ns |
-| 21-bit character | 4.41x | 1.00x | 4.91x | 18.92x | 0.42 ns |
-| 7-in-16-bit character | 7.23x | 1.00x | 3.58x | 10.02x | 0.23 ns |
-| 7-in-32-bit character | 4.54x | 1.00x | 5.07x | 5.67x | 0.41 ns |
-| 11-in-32-bit character | 4.51x | 1.00x | 5.04x | 9.55x | 0.41 ns |
-| 16-in-32-bit character | 4.49x | 1.00x | 5.01x | 15.04x | 0.42 ns |
-| double quote escape | 1.22x | 1.08x | 1.60x | 1.00x | 1.42 ns |
-| backslash escape | 1.22x | 1.07x | 1.04x | 1.00x | 1.44 ns |
-| character escape | 1.66x | 1.10x | 1.64x | 1.00x | 1.40 ns |
-| 7-bit escape | 1.21x | 1.00x | 2.83x | 4.08x | 1.80 ns |
-| null | 7.91x | 1.00x | 5.43x | 2.31x | 296.41 ns |
-| boolean | 8.10x | 1.00x | 5.62x | 2.32x | 285.32 ns |
-| empty string | 7.70x | 1.00x | 5.37x | 2.21x | 302.71 ns |
-| fixed-point float | 8.44x | 1.00x | 5.69x | 2.70x | 313.05 ns |
-| scientific float | 8.84x | 1.00x | 6.17x | 3.14x | 310.86 ns |
-| minimum float | 9.52x | 1.00x | 6.65x | 3.50x | 305.52 ns |
-| maximum float | 12.40x | 1.00x | 9.61x | 6.64x | 310.55 ns |
-| 32-bit (+) integer | 8.12x | 1.00x | 5.58x | 2.45x | 295.65 ns |
-| 32-bit (-) integer | 7.81x | 1.00x | 5.35x | 2.37x | 307.75 ns |
-| 64-bit (+) integer | 7.78x | 1.00x | 5.38x | 2.48x | 310.47 ns |
-| 64-bit (-) integer | 7.67x | 1.00x | 5.28x | 2.38x | 315.15 ns |
-| >64-bit (+) integer | 6.62x | 1.00x | 4.59x | 2.06x | 365.03 ns |
-| >64-bit (-) integer | 6.61x | 1.00x | 4.56x | 2.05x | 366.28 ns |
-| empty list | 7.86x | 1.00x | 4.96x | 2.13x | 326.47 ns |
-| non-empty list | 9.25x | 1.00x | 4.89x | 2.18x | 340.98 ns |
-| empty dictionary | 8.31x | 1.00x | 5.18x | 2.22x | 316.44 ns |
-| non-empty dictionary | 9.21x | 1.00x | 4.83x | 2.14x | 361.52 ns |
-| large list | 22.12x | 1.00x | 2.57x | 2.31x | 54.02 ns |
+| case | json | fastsimdjson | jsonyx | rapidjson (bytes) | rapidjson (str) | fastest time |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 7-bit character | 13.82x | 1.00x | 5.06x | 10.68x | 9.33x | 0.12 ns |
+| 8-bit character | 13.82x | 1.00x | 5.01x | 32.96x | 46.24x | 0.12 ns |
+| 11-bit character | 6.88x | 1.00x | 2.04x | 16.40x | 23.19x | 0.24 ns |
+| 16-bit character | 6.86x | 1.00x | 2.03x | 25.54x | 32.73x | 0.24 ns |
+| 21-bit character | 4.06x | 1.00x | 1.34x | 16.26x | 22.31x | 0.45 ns |
+| 7-in-16-bit character | 6.90x | 1.00x | 2.04x | 9.53x | 10.59x | 0.23 ns |
+| 7-in-32-bit character | 4.12x | 1.00x | 1.37x | 4.97x | 5.36x | 0.44 ns |
+| 11-in-32-bit character | 4.12x | 1.00x | 1.37x | 8.68x | 11.99x | 0.44 ns |
+| 16-in-32-bit character | 4.11x | 1.00x | 1.36x | 12.42x | 17.27x | 0.44 ns |
+| double quote escape | 1.34x | 1.00x | 1.35x | 1.07x | 1.25x | 1.30 ns |
+| backslash escape | 1.48x | 1.12x | 1.00x | 1.18x | 1.37x | 1.19 ns |
+| character escape | 1.78x | 1.00x | 1.57x | 1.07x | 1.28x | 1.30 ns |
+| 7-bit escape | 1.44x | 1.00x | 1.92x | 4.56x | 4.42x | 1.52 ns |
+| null | 8.07x | 1.00x | 5.74x | 2.26x | 2.30x | 292.28 ns |
+| boolean | 8.04x | 1.00x | 5.66x | 2.27x | 2.29x | 294.62 ns |
+| empty string | 7.91x | 1.00x | 5.73x | 2.22x | 2.25x | 301.86 ns |
+| fixed-point float | 8.26x | 1.00x | 5.62x | 2.78x | 2.80x | 314.99 ns |
+| scientific float | 8.76x | 1.00x | 5.62x | 3.21x | 3.26x | 315.38 ns |
+| minimum float | 8.98x | 1.00x | 5.57x | 3.47x | 3.50x | 319.03 ns |
+| maximum float | 12.21x | 1.00x | 5.58x | 6.56x | 6.61x | 317.45 ns |
+| 32-bit (+) integer | 7.68x | 1.00x | 5.54x | 2.41x | 2.44x | 312.40 ns |
+| 32-bit (-) integer | 7.75x | 1.00x | 5.60x | 2.34x | 2.37x | 310.33 ns |
+| 64-bit (+) integer | 7.67x | 1.00x | 5.46x | 2.36x | 2.38x | 314.79 ns |
+| 64-bit (-) integer | 7.70x | 1.00x | 5.52x | 2.46x | 2.51x | 313.56 ns |
+| >64-bit (+) integer | 6.51x | 1.00x | 4.80x | 2.10x | 2.12x | 371.28 ns |
+| >64-bit (-) integer | 6.46x | 1.00x | 4.75x | 2.07x | 2.11x | 373.13 ns |
+| empty list | 7.68x | 1.00x | 5.18x | 2.11x | 2.13x | 331.17 ns |
+| non-empty list | 9.02x | 1.00x | 5.09x | 2.20x | 2.23x | 345.21 ns |
+| empty dictionary | 7.76x | 1.00x | 5.18x | 2.15x | 2.19x | 330.93 ns |
+| non-empty dictionary | 9.00x | 1.00x | 5.23x | 2.10x | 2.13x | 363.78 ns |
+| large list | 20.74x | 1.00x | 6.60x | 2.16x | 2.13x | 57.79 ns |
 
 ### `dumpb` against orjson and msgspec
 
@@ -1144,15 +1150,16 @@ processors use SSE2 and ARM processors NEON.
 Small objects, as in messages and log records, encoded again and again
 (`bench_small.py`), without and with sorted keys (`OPT_SORT_KEYS`, and
 `order="sorted"` with msgspec). Same processor, Python 3.15.2, orjson 3.13.0,
-msgspec 0.23.0. Nanoseconds per call:
+msgspec 0.23.0, fastsimdjson 2.4.1 (all three are the wheels from PyPI).
+Nanoseconds per call:
 
 | object | `dumpb` | orjson | msgspec | `dumpb`, sorted | orjson, sorted | msgspec, sorted |
 |---|---:|---:|---:|---:|---:|---:|
-| `1` | 23 | 51 | 29 | 35 | 58 | 28 |
-| `{"foo": 123, "bar": "abc"}` | 49 | 74 | 55 | 71 | 96 | 78 |
-| `{"foo": 123, "bar": "abc", "abc": [1, 2, 3]}` | 70 | 92 | 90 | 94 | 118 | 126 |
-| 12 keys, integers | 114 | 150 | 183 | 179 | 233 | 286 |
-| 40 keys, integers | 313 | 456 | 541 | 649 | 1204 | 1269 |
+| `1` | 29 | 55 | 29 | 44 | 57 | 28 |
+| `{"foo": 123, "bar": "abc"}` | 55 | 72 | 55 | 82 | 93 | 81 |
+| `{"foo": 123, "bar": "abc", "abc": [1, 2, 3]}` | 75 | 90 | 90 | 103 | 116 | 128 |
+| 12 keys, integers | 121 | 148 | 183 | 189 | 230 | 285 |
+| 40 keys, integers | 337 | 464 | 556 | 689 | 1176 | 1284 |
 
 ### `minify`
 

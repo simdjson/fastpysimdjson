@@ -38,7 +38,7 @@ Issues = "https://github.com/simdjson/fastpysimdjson/issues"
 
 [project.optional-dependencies]
 test = ["pytest", "msgpack", "typing_extensions", "mypy"]
-bench = ["orjson", "jiter", "msgspec", "pydantic", "cattrs", "pysimdjson", "cysimdjson", "pyarrow", "polars", "duckdb", "msgpack", "ormsgpack", "python-rapidjson", "jsonyx"]
+bench = ["orjson", "jiter", "msgspec", "pydantic", "cattrs", "pysimdjson", "cysimdjson", "pyarrow", "polars", "duckdb", "msgpack", "ormsgpack", "python-rapidjson", "jsonyx>=2.7"]
 
 [tool.cibuildwheel]
 skip = ["pp*"]
