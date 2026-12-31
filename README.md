@@ -3,7 +3,7 @@
 Fast JSON for Python, built on [simdjson](https://github.com/simdjson/simdjson),
 the parser that reads JSON at gigabytes per second. fastsimdjson is a drop-in
 replacement for the `json` module (`loads`, `load`, `dumps`, `dump`) that
-gives the same results 3.5 to 4.3 times faster, and it goes further: lazy
+gives the same results 3.6 to 4.3 times faster, and it goes further: lazy
 parsing, streams of documents on many threads, Apache Arrow tables and
 MessagePack, in one package with no dependencies.
 
@@ -13,11 +13,11 @@ fastsimdjson is often two to four times faster than the alternatives:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_summary_dark.png">
-  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_summary.png" width="80%" alt="fastsimdjson against the competition, speed on one core relative to a fast alternative: Python objects to JSON str, 4.3 times json.dumps; MessagePack to JSON, 4.2 times ormsgpack with orjson; JSON to MessagePack, 4.0 times orjson with ormsgpack; NDJSON to Arrow, 3.6 times polars; Arrow to NDJSON, 2.4 times polars; a few fields of a document, 2.2 times msgspec; JSON to Python objects, 1.3 times orjson">
+  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_summary.png" width="80%" alt="fastsimdjson against the competition, speed on one core relative to a fast alternative: Python objects to JSON str, 4.3 times json.dumps; MessagePack to JSON, 4.2 times ormsgpack with orjson; JSON to MessagePack, 4.0 times orjson with ormsgpack; NDJSON to Arrow, 3.6 times polars; Arrow to NDJSON, 2.4 times polars; a few fields of a document, 2.5 times msgspec; JSON to Python objects, 1.3 times orjson">
 </picture>
 
-Against the standard `json` module, `loads` is 3.5 times faster and `parse`
-25 times faster. The files, the versions and the scripts are under
+Against the standard `json` module, `loads` is 3.6 times faster and `parse`
+24 times faster. The files, the versions and the scripts are under
 [Benchmarks](#benchmarks).
 
 * **Same results.** `loads` returns what `json.loads` returns, `dumps` the
@@ -25,7 +25,7 @@ Against the standard `json` module, `loads` is 3.5 times faster and `parse`
   bytes as `orjson.dumps`. Switching changes the speed, not the output.
 * **Typed.** `loads(data, type=T)` builds dataclasses, TypedDicts and
   other typed values straight from the parser, with the types checked: 1.6
-  to 2.1 times as fast as msgspec, 3.9 to 5.2 times as fast as pydantic.
+  to 2.0 times as fast as msgspec, 3.6 to 5.4 times as fast as pydantic.
 * **Only what you need.** `parse` gives lazy views and builds only the
   values you read; `fields=` extracts only some fields from each document of
   a stream, and `where=` keeps only the documents that match a condition,
@@ -132,12 +132,12 @@ doc["search_metadata"].as_dict()          # convert a subtree, like loads
 
 `loads(data, type=T)` returns the document as an instance of `T`, checked
 on the way. It builds dataclasses straight from the simdjson tape, without
-an intermediate dict, and is 1.6 to 2.1 times as fast as msgspec on one core
+an intermediate dict, and is 1.6 to 2.0 times as fast as msgspec on one core
 (see [Typed decoding](#typed-decoding)).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_typed_dark.png">
-  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_typed.png" width="80%" alt="JSON to dataclasses on one core, GB/s. twitter.json, a few fields: fastsimdjson 2.59, msgspec Struct 1.53, msgspec dataclasses 1.43, pydantic 0.66, orjson with cattrs 0.57. citm_catalog.json typed in full: fastsimdjson 1.00, msgspec Struct 0.64, msgspec dataclasses 0.47, pydantic 0.19, orjson with cattrs 0.19. GH Archive NDJSON, 6 fields: fastsimdjson 2.05, msgspec Struct 1.29, msgspec dataclasses 1.16, pydantic 0.52, orjson with cattrs 0.42">
+  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_typed.png" width="80%" alt="JSON to dataclasses on one core, GB/s. twitter.json, a few fields: fastsimdjson 2.71, msgspec Struct 1.47, msgspec dataclasses 1.36, pydantic 0.75, orjson with cattrs 0.56. citm_catalog.json typed in full: fastsimdjson 1.01, msgspec Struct 0.64, msgspec dataclasses 0.53, pydantic 0.19, orjson with cattrs 0.19. GH Archive NDJSON, 6 fields: fastsimdjson 2.06, msgspec Struct 1.29, msgspec dataclasses 1.15, pydantic 0.49, orjson with cattrs 0.42">
 </picture>
 
 ```python
@@ -802,7 +802,7 @@ it with `isinstance`. `Object` is a `Mapping[str, Any]` and `Array` a
 ## Build and test
 
 Python 3.10 or newer, and a C++17 compiler (clang, GCC or MSVC). The simdjson
-5.5.0 and simdutf 9.2.1 amalgamations, simdjson_arrow 0.1.7 (NDJSON to Arrow
+5.6.1 and simdutf 9.2.1 amalgamations, simdjson_arrow 0.1.7 (NDJSON to Arrow
 and back: `simdjson_arrow.h` and `simdjson_arrow.cpp`) and simdjson_msgpack
 0.1.4 (JSON to MessagePack and back: `simdjson_msgpack.h` and
 `simdjson_msgpack.cpp`), both under the Apache-2.0 license, are already in
@@ -919,7 +919,7 @@ python bench_minify.py
 
 Intel Xeon Gold 6548N (Emerald Rapids), one core unless stated otherwise,
 Python 3.14.10 (free-threaded Python 3.14.10t for the streams on several
-threads), fastsimdjson 2.0.1 (simdjson 5.1.1) built with GCC 16.2, the 22
+threads), fastsimdjson 2.5.0 (simdjson 5.6.1) built with GCC 16.2, the 22
 files of [simdjson-data](https://github.com/simdjson/simdjson-data). The scripts are in
 this repository and in
 [the blog repository](https://github.com/lemire/Code-used-on-Daniel-Lemire-s-blog/tree/master/2026/09/pysimdjson).
@@ -931,7 +931,7 @@ geometric mean over the 22 files (higher is better).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_loads_dark.png">
-  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_loads.png" width="80%" alt="Parsing JSON in Python: fastsimdjson loads 0.77 GB/s, orjson 0.60, jiter 0.54, msgspec 0.53, jiter without its string cache 0.44, pysimdjson 0.44, cysimdjson 0.43, ujson 0.37, python-rapidjson 0.24, simplejson 0.23, json 0.22">
+  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_loads.png" width="80%" alt="Parsing JSON in Python: fastsimdjson loads 0.80 GB/s, orjson 0.61, jiter 0.58, msgspec 0.54, jiter without its string cache 0.46, pysimdjson 0.44, cysimdjson 0.44, ujson 0.37, python-rapidjson 0.24, simplejson 0.23, json 0.22">
 </picture>
 
 | parser | GB/s | vs `json.loads` |
@@ -940,29 +940,29 @@ geometric mean over the 22 files (higher is better).
 | simplejson 4.3.0 | 0.23 | 1.04× |
 | python-rapidjson 1.26 | 0.24 | 1.08× |
 | ujson 6.1.0 | 0.37 | 1.65× |
-| cysimdjson 26.27 | 0.43 | 1.95× |
+| cysimdjson 26.27 | 0.44 | 1.97× |
 | pysimdjson 8.0.0 | 0.44 | 1.99× |
-| jiter 0.19.0 (no string cache) | 0.44 | 1.99× |
-| msgspec 0.22.0 | 0.53 | 2.38× |
-| jiter 0.19.0 (string cache, the default) | 0.54 | 2.44× |
-| orjson 3.13.0 | 0.60 | 2.70× |
-| **fastsimdjson `loads`** | **0.77** | **3.47×** |
+| jiter 0.21.0 (no string cache) | 0.46 | 2.06× |
+| msgspec 0.23.0 | 0.54 | 2.41× |
+| jiter 0.21.0 (string cache, the default) | 0.58 | 2.61× |
+| orjson 3.13.0 | 0.61 | 2.73× |
+| **fastsimdjson `loads`** | **0.80** | **3.60×** |
 
-fastsimdjson is the fastest on 21 of the 22 files. orjson is 13% faster on
-`numbers.json`, an array of floating-point numbers. On numbers, both spend
-most of their time creating Python floats, which costs the same in both:
+fastsimdjson is the fastest on all 22 files. On `numbers.json`, an array of
+floating-point numbers, the lead over orjson is small (about 3%): both spend
+most of their time creating Python floats, which costs the same in both.
 simdjson parses the numbers of these files faster than orjson's parser
 (yyjson), but that is a small part of the total. Part of the gain comes from
 pausing the garbage collector while the objects are built. fastsimdjson's
-lead over orjson is 1.28× with the collector enabled and 1.17× with it
-disabled (geometric means); without the collector, orjson is also 4 to 5%
-faster on `canada.json` and `mesh.json`. yyjson 4.0.6 is left out: it
+lead over orjson is 1.32× with the collector enabled and 1.20× with it
+disabled (geometric means); without the collector, the lead on `canada.json`
+and `mesh.json` is about 5%. yyjson 4.0.6 is left out: it
 returns wrong strings for non-ASCII text. jiter (the parser of pydantic)
 caches strings by default; turning the cache off (`cache_mode=False`) makes it
 slower here.
 
 Parsing is no longer the bottleneck. simdjson alone parses these files at
-3.1 GB/s. It accounts for about a third of the time of `loads`; the rest goes
+3.4 GB/s. It accounts for about a quarter of the time of `loads`; the rest goes
 into creating Python objects. Freeing those objects later costs about a sixth
 of the total. Even if parsing took no time at all, `loads` would be less than
 1.5 times faster.
@@ -974,22 +974,22 @@ and the screen name of the 100 statuses of `twitter.json`:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_parse_dark.png">
-  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_parse.png" width="80%" alt="Reading part of twitter.json: fastsimdjson parse 156 µs, pysimdjson 170, cysimdjson 235, msgspec 336, fastsimdjson loads 843, orjson 981, jiter 1148, jiter without its string cache 1580, json 3977">
+  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_parse.png" width="80%" alt="Reading part of twitter.json: fastsimdjson parse 142 µs, pysimdjson 170, cysimdjson 189, msgspec 354, fastsimdjson loads 830, orjson 1006, jiter 1090, jiter without its string cache 1534, json 3464">
 </picture>
 
 | method | µs |
 |---|---:|
-| `json.loads` | 3977 |
-| jiter (no string cache) | 1580 |
-| jiter (string cache) | 1148 |
-| orjson | 981 |
-| fastsimdjson `loads` | 843 |
-| msgspec (typed `Struct`) | 336 |
-| cysimdjson (lazy) | 235 |
+| `json.loads` | 3464 |
+| jiter (no string cache) | 1534 |
+| jiter (string cache) | 1090 |
+| orjson | 1006 |
+| fastsimdjson `loads` | 830 |
+| msgspec (typed `Struct`) | 354 |
+| cysimdjson (lazy) | 189 |
 | pysimdjson (lazy) | 170 |
-| **fastsimdjson `parse`** | **156** |
+| **fastsimdjson `parse`** | **142** |
 
-Here `parse` is about 25 times faster than `json.loads` and 5.4 times faster
+Here `parse` is about 24 times faster than `json.loads` and 5.8 times faster
 than `loads`. Most of its time is the simdjson parse itself.
 
 ### Typed decoding
@@ -1011,22 +1011,22 @@ of 7 (`python bench_typed.py simdjson-data/jsonexamples gharchive.ndjson`):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_typed_dark.png">
-  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_typed.png" width="80%" alt="JSON to dataclasses on one core, GB/s. twitter.json, a few fields: fastsimdjson 2.59, msgspec Struct 1.53, msgspec dataclasses 1.43, pydantic 0.66, orjson with cattrs 0.57. citm_catalog.json typed in full: fastsimdjson 1.00, msgspec Struct 0.64, msgspec dataclasses 0.47, pydantic 0.19, orjson with cattrs 0.19. GH Archive NDJSON, 6 fields: fastsimdjson 2.05, msgspec Struct 1.29, msgspec dataclasses 1.16, pydantic 0.52, orjson with cattrs 0.42">
+  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_typed.png" width="80%" alt="JSON to dataclasses on one core, GB/s. twitter.json, a few fields: fastsimdjson 2.71, msgspec Struct 1.47, msgspec dataclasses 1.36, pydantic 0.75, orjson with cattrs 0.56. citm_catalog.json typed in full: fastsimdjson 1.01, msgspec Struct 0.64, msgspec dataclasses 0.53, pydantic 0.19, orjson with cattrs 0.19. GH Archive NDJSON, 6 fields: fastsimdjson 2.06, msgspec Struct 1.29, msgspec dataclasses 1.15, pydantic 0.49, orjson with cattrs 0.42">
 </picture>
 
 | | twitter | citm | gh |
 |---|---:|---:|---:|
-| **fastsimdjson `loads(type=)`** | **2594** | **996** | **2055** |
-| msgspec (Struct) | 1530 | 636 | 1295 |
-| msgspec (dataclass) | 1431 | 470 | 1158 |
-| pydantic 2.14 | 662 | 192 | 517 |
-| orjson + cattrs | 567 | 187 | 420 |
-| fastsimdjson `loads` (dicts, untyped) | 932 | 1066 | 432 |
+| **fastsimdjson `loads(type=)`** | **2714** | **1010** | **2059** |
+| msgspec (Struct) | 1468 | 639 | 1289 |
+| msgspec (dataclass) | 1361 | 532 | 1154 |
+| pydantic 2.14 | 748 | 188 | 491 |
+| orjson + cattrs | 557 | 188 | 419 |
+| fastsimdjson `loads` (dicts, untyped) | 939 | 1110 | 433 |
 
-fastsimdjson is 1.6 to 1.7 times as fast as msgspec with Structs, 1.8 to 2.1
-times as fast with the same dataclasses, and 3.9 to 5.2 times as fast as
+fastsimdjson is 1.6 to 1.8 times as fast as msgspec with Structs, 1.8 to 2.0
+times as fast with the same dataclasses, and 3.6 to 5.4 times as fast as
 pydantic. When most of the document is not needed (twitter, gh), typed
-decoding is also 2.8 to 4.8 times as fast as building the dicts.
+decoding is also 2.9 to 4.8 times as fast as building the dicts.
 
 On free-threaded Python 3.14.10t, `loads_many(data, type=T, threads=N)` read
 the 886 MB GH Archive file into dataclasses at 1.82 GB/s on one thread,
@@ -1309,22 +1309,22 @@ files; best of three runs:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_ndjson_dark.png">
-  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_ndjson.png" width="80%" alt="Reading NDJSON: fastsimdjson parse_many 1.14 GB/s, loads_many 0.40, msgspec decode_lines 0.36, fastsimdjson loads per line 0.34, orjson per line 0.27, msgspec decode per line 0.27, jiter per line 0.24, jiter without its string cache per line 0.21, json per line 0.12">
+  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_ndjson.png" width="80%" alt="Reading NDJSON: fastsimdjson parse_many 1.14 GB/s, loads_many 0.40, msgspec decode_lines 0.34, fastsimdjson loads per line 0.34, orjson per line 0.26, msgspec decode per line 0.25, jiter per line 0.23, jiter without its string cache per line 0.21, json per line 0.12">
 </picture>
 
 | method | ms | GB/s |
 |---|---:|---:|
-| `json.loads` on each line | 163 | 0.12 |
-| jiter on each line (no string cache) | 94 | 0.21 |
-| jiter on each line (string cache) | 84 | 0.24 |
-| msgspec `decode` on each line | 74 | 0.27 |
-| orjson on each line | 74 | 0.27 |
-| fastsimdjson `loads` on each line | 58 | 0.34 |
-| msgspec `decode_lines` | 55 | 0.36 |
+| `json.loads` on each line | 164 | 0.12 |
+| jiter on each line (no string cache) | 96 | 0.21 |
+| jiter on each line (string cache) | 84 | 0.23 |
+| msgspec `decode` on each line | 78 | 0.25 |
+| orjson on each line | 76 | 0.26 |
+| fastsimdjson `loads` on each line | 57 | 0.34 |
+| msgspec `decode_lines` | 57 | 0.34 |
 | fastsimdjson `loads_many` | 49 | 0.40 |
 | fastsimdjson `parse_many` (views only) | 17 | 1.14 |
 
-`loads_many` is 13% faster than msgspec's `decode_lines`. `parse_many` only creates the views; reading values from them adds to
+`loads_many` is 17% faster than msgspec's `decode_lines`. `parse_many` only creates the views; reading values from them adds to
 its time.
 
 ### Streams on several threads
